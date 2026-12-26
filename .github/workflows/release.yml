@@ -1,0 +1,186 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (optional, defaults to v<Info.plist version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and verify release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          plist_short_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Sources/GeminiAutoApprover/Info.plist)"
+          plist_build_num="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Sources/GeminiAutoApprover/Info.plist)"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag_name="${INPUT_TAG:-v${plist_short_version}}"
+          else
+            tag_name="$REF_NAME"
+          fi
+
+          if [[ ! "$tag_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: TAG_NAME '${tag_name}' does not match ^vX.Y.Z(-prerelease)?$" >&2
+            exit 1
+          fi
+
+          tag_version="${tag_name#v}"
+          expected_short_version="${tag_version%%-*}"
+          if [ "$plist_short_version" != "$expected_short_version" ]; then
+            echo "Error: Info.plist CFBundleShortVersionString ('${plist_short_version}') does not match release tag '${tag_name}' (expected '${expected_short_version}')" >&2
+            exit 1
+          fi
+
+          echo "tag_name=${tag_name}" >> "$GITHUB_OUTPUT"
+          echo "version=${tag_version}" >> "$GITHUB_OUTPUT"
+          echo "build_num=${plist_build_num}" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build release app bundle & run self-checks
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build_app.sh install_and_start.command
+          ./scripts/build_app.sh
+          .build/AutoGemini.app/Contents/MacOS/GeminiAutoApprover --check
+
+      - name: Package DMG, ZIP, and checksums
+        id: package
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          dmg_name="AutoGemini-${VERSION}-arm64.dmg"
+          zip_name="AutoGemini-${VERSION}-arm64.zip"
+          dmg_path=".build/${dmg_name}"
+          zip_path=".build/${zip_name}"
+          sums_path=".build/SHA256SUMS.txt"
+
+          # 1. Build DMG with drag-to-Applications symlink
+          dmg_stage="$(mktemp -d)"
+          trap 'rm -rf "$dmg_stage"' EXIT
+          cp -R ".build/AutoGemini.app" "$dmg_stage/AutoGemini.app"
+          ln -s /Applications "$dmg_stage/Applications"
+          hdiutil create \
+            -volname "AutoGemini ${VERSION}" \
+            -srcfolder "$dmg_stage" \
+            -ov \
+            -format UDZO \
+            "$dmg_path"
+
+          # 2. Build ZIP containing .app + install_and_start.command
+          zip_stage="$(mktemp -d)"
+          mkdir -p "$zip_stage/AutoGemini-${VERSION}"
+          cp -R ".build/AutoGemini.app" "$zip_stage/AutoGemini-${VERSION}/AutoGemini.app"
+          cp "install_and_start.command" "$zip_stage/AutoGemini-${VERSION}/install_and_start.command"
+          chmod 755 "$zip_stage/AutoGemini-${VERSION}/install_and_start.command"
+          ditto -c -k --sequesterRsrc --keepParent "$zip_stage/AutoGemini-${VERSION}" "$zip_path"
+          rm -rf "$zip_stage"
+
+          dmg_sha256="$(shasum -a 256 "$dmg_path" | awk '{print $1}')"
+          zip_sha256="$(shasum -a 256 "$zip_path" | awk '{print $1}')"
+          {
+            echo "${dmg_sha256}  ${dmg_name}"
+            echo "${zip_sha256}  ${zip_name}"
+          } > "$sums_path"
+
+          echo "dmg_name=${dmg_name}" >> "$GITHUB_OUTPUT"
+          echo "dmg_path=${dmg_path}" >> "$GITHUB_OUTPUT"
+          echo "dmg_sha256=${dmg_sha256}" >> "$GITHUB_OUTPUT"
+          echo "zip_name=${zip_name}" >> "$GITHUB_OUTPUT"
+          echo "zip_path=${zip_path}" >> "$GITHUB_OUTPUT"
+          echo "zip_sha256=${zip_sha256}" >> "$GITHUB_OUTPUT"
+          echo "sums_path=${sums_path}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_NUM: ${{ steps.meta.outputs.build_num }}
+          DMG_NAME: ${{ steps.package.outputs.dmg_name }}
+          DMG_PATH: ${{ steps.package.outputs.dmg_path }}
+          DMG_SHA256: ${{ steps.package.outputs.dmg_sha256 }}
+          ZIP_NAME: ${{ steps.package.outputs.zip_name }}
+          ZIP_PATH: ${{ steps.package.outputs.zip_path }}
+          ZIP_SHA256: ${{ steps.package.outputs.zip_sha256 }}
+          SUMS_PATH: ${{ steps.package.outputs.sums_path }}
+        run: |
+          set -euo pipefail
+          short_sha="$(git rev-parse --short=7 HEAD)"
+          changelog_section=""
+          if [ -f CHANGELOG.md ]; then
+            changelog_section="$(awk '
+              /^## / { if (found) exit; found=1; next }
+              found { lines[++n] = $0 }
+              END {
+                start = 1
+                while (start <= n && lines[start] == "") start++
+                end = n
+                while (end >= start && lines[end] == "") end--
+                for (i = start; i <= end; i++) print lines[i]
+              }
+            ' CHANGELOG.md)"
+          fi
+
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+          {
+            echo "## AutoGemini ${VERSION} (Build ${BUILD_NUM})"
+            if [ -n "$changelog_section" ]; then
+              echo ""
+              echo "### 更新日志 / Changelog"
+              printf '%s\n' "$changelog_section"
+            fi
+            echo ""
+            echo "### 安装方式 / Installation"
+            echo "- **DMG**：下载 \`${DMG_NAME}\`，打开后将 \`AutoGemini.app\` 拖入 \`Applications\`。"
+            echo "- **ZIP（含一键脚本）**：下载并解压 \`${ZIP_NAME}\`，双击 \`install_and_start.command\` 自动安装并启动。"
+            echo ""
+            echo "### SHA-256 校验 / Checksums"
+            echo "- \`${DMG_NAME}\`: \`${DMG_SHA256}\`"
+            echo "- \`${ZIP_NAME}\`: \`${ZIP_SHA256}\`"
+            echo "- Commit: \`${short_sha}\`"
+          } > "$notes_file"
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release edit "$TAG_NAME" \
+              --title "AutoGemini ${VERSION} (Build ${BUILD_NUM})" \
+              --notes-file "$notes_file"
+            gh release upload "$TAG_NAME" "$DMG_PATH" "$ZIP_PATH" "$SUMS_PATH" --clobber
+          else
+            release_args=(
+              "$TAG_NAME"
+              "$DMG_PATH"
+              "$ZIP_PATH"
+              "$SUMS_PATH"
+              --title "AutoGemini ${VERSION} (Build ${BUILD_NUM})"
+              --notes-file "$notes_file"
+            )
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+              release_args+=(--target "$GITHUB_SHA")
+            fi
+            gh release create "${release_args[@]}"
+          fi
