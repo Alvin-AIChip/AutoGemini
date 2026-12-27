@@ -53,13 +53,19 @@ final class CardSampleStore {
                     self.seen.insert(sample)
                 } else {
                     self.full = true
-                    self.report("卡片样本已达保存上限（\(self.limit) 种）")
+                    self.report(tr(
+                        "Card sample store reached its limit (\(self.limit) shapes)",
+                        "卡片样本已达保存上限（\(self.limit) 种）"
+                    ))
                 }
                 self.reportedError = false
             } catch {
                 guard !self.reportedError else { return }
                 self.reportedError = true
-                self.report("卡片样本暂不可写")
+                self.report(tr(
+                    "Card sample store is temporarily not writable",
+                    "卡片样本暂不可写"
+                ))
             }
         }
     }

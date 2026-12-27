@@ -1,6 +1,25 @@
 import ApplicationServices
 import Foundation
 
+public func axProbeIsEnglish() -> Bool {
+    if let env = ProcessInfo.processInfo.environment["AUTOGEMINI_LANG"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+       !env.isEmpty {
+        if env.hasPrefix("en") { return true }
+        if env.hasPrefix("zh") { return false }
+    }
+    if let primary = Locale.preferredLanguages.first?.lowercased(), !primary.isEmpty {
+        return !primary.hasPrefix("zh")
+    }
+    if let lang = ProcessInfo.processInfo.environment["LANG"]?.lowercased(), lang.hasPrefix("zh") {
+        return false
+    }
+    return true
+}
+
+public func axProbeTr(_ en: String, _ zh: String) -> String {
+    axProbeIsEnglish() ? en : zh
+}
+
 public struct AXProbeOptions: Equatable {
     public let pendingDetails: Bool
     public let sidebarOnly: Bool
@@ -57,7 +76,10 @@ public enum AXProbeOptionError: Error, LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .invalidMaxRows:
-            return "--max-rows 需要一个大于等于 1 的整数。"
+            return axProbeTr(
+                "--max-rows requires an integer greater than or equal to 1.",
+                "--max-rows 需要一个大于等于 1 的整数。"
+            )
         }
     }
 }
@@ -66,6 +88,7 @@ public func truncateSidebarRows<T>(_ rows: [T], maxRows: Int) -> [T] {
     Array(rows.prefix(max(0, maxRows)))
 }
 
+// Target Gemini Desktop sidebar status tokens (both Chinese and English Gemini locales).
 private let sidebarStatusMarkers: [(pattern: String, label: String)] = [
     ("需要注意", "需要注意"),
     ("未读", "未读"),

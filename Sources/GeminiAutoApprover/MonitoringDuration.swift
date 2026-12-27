@@ -1,3 +1,4 @@
+/// User-selectable monitoring session duration before automatic pause.
 enum MonitoringDuration: String, CaseIterable {
     case always
     case fifteenMinutes
@@ -15,12 +16,12 @@ enum MonitoringDuration: String, CaseIterable {
 
     var label: String {
         switch self {
-        case .always: return "一直开启"
-        case .fifteenMinutes: return "15 分钟"
-        case .oneHour: return "1 小时"
-        case .sixHours: return "6 小时"
-        case .twelveHours: return "12 小时"
-        case .twentyFourHours: return "24 小时"
+        case .always: return tr("Always On", "一直开启")
+        case .fifteenMinutes: return tr("15 Minutes", "15 分钟")
+        case .oneHour: return tr("1 Hour", "1 小时")
+        case .sixHours: return tr("6 Hours", "6 小时")
+        case .twelveHours: return tr("12 Hours", "12 小时")
+        case .twentyFourHours: return tr("24 Hours", "24 小时")
         }
     }
 

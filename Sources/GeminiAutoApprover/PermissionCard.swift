@@ -9,15 +9,16 @@ enum PermissionCategory: String, CaseIterable, Codable {
 
     var label: String {
         switch self {
-        case .mcp: return "MCP 工具"
-        case .terminalNetwork: return "终端联网"
-        case .terminalLocal: return "本地终端"
-        case .externalChange: return "对外发送与变更"
+        case .mcp: return tr("MCP Tool", "MCP 工具")
+        case .terminalNetwork: return tr("Terminal (Network)", "终端联网")
+        case .terminalLocal: return tr("Terminal (Local)", "本地终端")
+        case .externalChange: return tr("External Send & Change", "对外发送与变更")
         }
     }
 }
 
 struct PermissionCard: Equatable {
+    /// Raw values are preserved for backwards-compatible `CardSample` JSON serialization on disk.
     enum Parameters: String, Codable {
         case empty = "空对象"
         case object = "非空对象"
@@ -29,12 +30,31 @@ struct PermissionCard: Equatable {
             guard let object else { self = .unavailable; return }
             self = object.isEmpty ? .empty : .object
         }
+
+        var label: String {
+            switch self {
+            case .empty: return tr("empty object", "空对象")
+            case .object: return tr("non-empty object", "非空对象")
+            case .detailText: return tr("detail text readable", "详情文本可读")
+            case .commandText: return tr("command text readable", "命令文本可读")
+            case .unavailable: return tr("parameters unavailable", "未读到参数对象")
+            }
+        }
     }
 
+    /// Raw values are preserved for backwards-compatible `CardSample` JSON serialization on disk.
     enum Evidence: String, Codable {
         case cardText = "卡片文案"
         case details = "卡片参数"
         case unresolved = "类型未核实"
+
+        var label: String {
+            switch self {
+            case .cardText: return tr("card text", "卡片文案")
+            case .details: return tr("card parameters", "卡片参数")
+            case .unresolved: return tr("type unverified", "类型未核实")
+            }
+        }
     }
 
     let category: PermissionCategory?
@@ -58,8 +78,8 @@ struct PermissionCard: Equatable {
     ]
 
     static func classify(heading: String?, text: [String], networkNotice: Bool = false) -> Self {
-        if heading == "运行命令" {
-            let commandLabels = text.indices.filter { text[$0] == "命令" }
+        if heading == "运行命令" || heading == "Run Command" || heading == "Running command" {
+            let commandLabels = text.indices.filter { text[$0] == "命令" || text[$0] == "Command" }
             if commandLabels.count == 1, commandLabels[0] > 0, commandLabels[0] + 2 < text.count,
                !text[commandLabels[0] + 1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return Self(category: networkNotice ? .terminalNetwork : nil, provider: nil, operation: nil,
@@ -135,12 +155,26 @@ struct PermissionCard: Equatable {
     }
 
     private static func displayedTool(heading: String, prompt: String) -> String? {
-        let prefix = "要运行“"
-        let suffix = "”吗？"
-        guard heading.hasPrefix(prefix), heading.hasSuffix(suffix) else { return nil }
-        let display = String(heading.dropFirst(prefix.count).dropLast(suffix.count))
-        guard !display.isEmpty, display.utf8.count <= 160,
-              prompt == "Allow Gemini to run \(display) on your machine?" else { return nil }
+        var extractedDisplay: String?
+        let zhPrefix = "要运行“"
+        let zhSuffix = "”吗？"
+        let enPrefix = "Run “"
+        let enSuffix = "”?"
+        let enPlainPrefix = "Run \""
+        let enPlainSuffix = "\"?"
+        if heading.hasPrefix(zhPrefix), heading.hasSuffix(zhSuffix) {
+            extractedDisplay = String(heading.dropFirst(zhPrefix.count).dropLast(zhSuffix.count))
+        } else if heading.hasPrefix(enPrefix), heading.hasSuffix(enSuffix) {
+            extractedDisplay = String(heading.dropFirst(enPrefix.count).dropLast(enSuffix.count))
+        } else if heading.hasPrefix(enPlainPrefix), heading.hasSuffix(enPlainSuffix) {
+            extractedDisplay = String(heading.dropFirst(enPlainPrefix.count).dropLast(enPlainSuffix.count))
+        }
+        guard let display = extractedDisplay,
+              !display.isEmpty,
+              display.utf8.count <= 160,
+              prompt == "Allow Gemini to run \(display) on your machine?" else {
+            return nil
+        }
         return display.lowercased().replacingOccurrences(of: " ", with: "_")
     }
 

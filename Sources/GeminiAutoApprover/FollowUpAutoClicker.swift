@@ -4,6 +4,7 @@ import CryptoKit
 import GeminiAccessibility
 
 enum FollowUpMatcher {
+    // Target Gemini Desktop affirmative suggestion chip labels across Chinese and English locales.
     static let affirmativeLabels: Set<String> = [
         "是",
         "是的",
@@ -18,6 +19,7 @@ enum FollowUpMatcher {
         "confirm",
     ]
 
+    // Target Gemini Desktop negative suggestion chip labels across Chinese and English locales.
     static let negativeLabels: Set<String> = [
         "否",
         "不",
@@ -201,7 +203,10 @@ final class FollowUpAutoClicker {
         defaults.set(isSubEnabled, forKey: Self.enabledPreferenceKey)
         resetStreak()
         cancelPendingConfirmation()
-        log(isSubEnabled ? "已开启自动点击末尾「↳ 是 / Yes-No」确认" : "已关闭自动点击末尾「↳ 是 / Yes-No」确认")
+        log(isSubEnabled
+            ? tr("Enabled auto-clicking trailing \"↳ Yes / No\" follow-up confirmations", "已开启自动点击末尾「↳ 是 / Yes-No」确认")
+            : tr("Disabled auto-clicking trailing \"↳ Yes / No\" follow-up confirmations", "已关闭自动点击末尾「↳ 是 / Yes-No」确认")
+        )
         onStateChange?()
     }
 
@@ -209,7 +214,10 @@ final class FollowUpAutoClicker {
         maxStreak = max(1, limit)
         defaults.set(maxStreak, forKey: Self.maxStreakPreferenceKey)
         resetStreak()
-        log("自动点击「是 / Yes」单轮连续上限已设为 \(maxStreak) 次")
+        log(tr(
+            "Set trailing \"Yes\" consecutive click limit to \(maxStreak)",
+            "自动点击「是 / Yes」单轮连续上限已设为 \(maxStreak) 次"
+        ))
         onStateChange?()
     }
 
@@ -273,7 +281,10 @@ final class FollowUpAutoClicker {
 
         if dryRun {
             markHandled(candidate.signature)
-            log("[只读观察] 检测到末尾「是 / Yes」确认控件（标签：\(candidate.label)）")
+            log(tr(
+                "[Dry-Run] Detected trailing \"Yes\" confirmation control (label: \(candidate.label))",
+                "[只读观察] 检测到末尾「是 / Yes」确认控件（标签：\(candidate.label)）"
+            ))
             return
         }
 
@@ -283,15 +294,25 @@ final class FollowUpAutoClicker {
 
         let configuredDelay = delayController.delaySeconds
         if configuredDelay > 0 {
-            log("[演示延迟] 检测到末尾确认控件「\(candidate.label)」，将在 \(AutoActionDelayController.formatSeconds(configuredDelay)) 秒后自动点击")
+            let sec = AutoActionDelayController.formatSeconds(configuredDelay)
+            log(tr(
+                "[Demo Delay] Detected trailing confirmation control \"\(candidate.label)\"; auto-clicking in \(sec)s",
+                "[演示延迟] 检测到末尾确认控件「\(candidate.label)」，将在 \(sec) 秒后自动点击"
+            ))
         }
 
         let expectedSig = candidate.signature
         confirmHandle = delayController.scheduleDelayedAction(
             token: "followup",
             minimumFloor: 0.55,
-            actionTitle: "自动点击末尾确认「\(candidate.label)」",
-            detail: "会话末尾建议 / 二选一确认"
+            actionTitle: tr(
+                "Auto-click trailing confirmation \"\(candidate.label)\"",
+                "自动点击末尾确认「\(candidate.label)」"
+            ),
+            detail: tr(
+                "Reply-end follow-up / Yes-No confirmation",
+                "会话末尾建议 / 二选一确认"
+            )
         ) { [weak self] in
             guard let self else { return }
             self.confirmHandle = nil
@@ -321,11 +342,17 @@ final class FollowUpAutoClicker {
             if status == .success || status == .cannotComplete {
                 self.currentStreak += 1
                 self.lastClickAt = Date()
-                log("[追问确认] 已自动点击「\(verified.label)」（连续第 \(self.currentStreak)/\(self.maxStreak) 次）")
+                log(tr(
+                    "[Follow-Up] Auto-clicked \"\(verified.label)\" (streak \(self.currentStreak)/\(self.maxStreak))",
+                    "[追问确认] 已自动点击「\(verified.label)」（连续第 \(self.currentStreak)/\(self.maxStreak) 次）"
+                ))
                 self.onStateChange?()
                 self.onActionTriggered?()
             } else {
-                log("[追问确认] 点击「\(verified.label)」返回状态码 \(status.rawValue)")
+                log(tr(
+                    "[Follow-Up] Clicking \"\(verified.label)\" returned status \(status.rawValue)",
+                    "[追问确认] 点击「\(verified.label)」返回状态码 \(status.rawValue)"
+                ))
             }
         }
     }
@@ -440,7 +467,7 @@ final class FollowUpAutoClicker {
         return result
     }
 
-    /// Locate the chat pane root (parent of transcript.scrollArea) so we ALSO inspect sibling bars below scrollArea!
+    /// Locates the chat pane root (parent of `transcript.scrollArea`) so sibling bars below `scrollArea` are also inspected.
     private func chatPaneContainer(in window: AXUIElement, scrollArea: AXUIElement) -> AXUIElement? {
         guard let hosting = AX.children(window, role: kAXGroupRole) else { return nil }
         var stack = hosting
@@ -457,7 +484,7 @@ final class FollowUpAutoClicker {
         return nil
     }
 
-    /// Dump full structural AX tree (redacting long text > 36 chars) so we never miss custom Elements/WebView roles.
+    /// Dumps a structural AX subtree (redacting text > 24 chars) for local diagnostics on custom Elements/WebView roles.
     private func dumpSubtree(_ root: AXUIElement, label: String, maxNodes: Int = 180) -> [String] {
         var lines = ["=== \(label) ==="]
         var stack: [(AXUIElement, Int)] = [(root, 0)]
@@ -502,7 +529,7 @@ final class FollowUpAutoClicker {
         try? body.data(using: .utf8)?.write(to: url, options: .atomic)
     }
 
-    /// Walk subtree collecting pressable affirmative/negative candidates (including StaticText whose parent has AXPress!).
+    /// Walks a subtree collecting pressable affirmative/negative candidates (including StaticText whose parent exposes AXPress).
     private func collectButtonsInRoot(_ root: AXUIElement, maxNodes: Int = 500) -> (
         groups: [[(button: AXUIElement, label: String)]],
         staticTexts: [String],
@@ -532,7 +559,7 @@ final class FollowUpAutoClicker {
                     }
                     staticTexts.append(String(val.prefix(100)))
 
-                    // Fallback: if StaticText itself says "是" / "↳ 是" / "Yes" and a nearby ancestor (depth <= 3) has AXPress!
+                    // Fallback: if StaticText itself displays an affirmative label (e.g. "Yes" / "↳ Yes") and a nearby ancestor (depth <= 3) has AXPress.
                     if FollowUpMatcher.isAffirmative(val) {
                         if let pressTarget = ([node] + ancestors.suffix(3).reversed()).first(where: { canPressOrConfirm($0) }) {
                             let targetID = AX.text(pressTarget, kAXIdentifierAttribute)
@@ -577,7 +604,7 @@ final class FollowUpAutoClicker {
     }
 
     private func findLatestFollowUpYes() -> Candidate? {
-        // Tell AppKit/SwiftUI/WebKit views to expose full accessibility subtrees (crucial for WebArea / Elements cards!)
+        // Tell AppKit/SwiftUI/WebKit views to expose full accessibility subtrees (crucial for WebArea / Elements cards).
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: geminiBundleID)
             .filter { !$0.isTerminated }
         guard apps.count == 1, let app = apps.first else { return nil }

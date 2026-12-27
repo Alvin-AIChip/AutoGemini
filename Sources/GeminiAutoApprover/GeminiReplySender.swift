@@ -9,6 +9,7 @@ enum GeminiReplySender {
         case failed(String)
     }
 
+    // Target Gemini Desktop composer placeholders across English and Chinese locales.
     private static let inputPlaceholders: Set<String> = [
         "问问 gemini",
         "ask gemini",
@@ -17,6 +18,7 @@ enum GeminiReplySender {
         "发消息给 gemini",
     ]
 
+    // Target Gemini Desktop Send button accessibility labels.
     private static let sendLabels: Set<String> = [
         "发送",
         "传送",
@@ -25,6 +27,7 @@ enum GeminiReplySender {
         "send message",
     ]
 
+    // Target Gemini Desktop Stop button accessibility labels.
     private static let stopLabels: Set<String> = [
         "停止",
         "停止生成",
@@ -46,7 +49,10 @@ enum GeminiReplySender {
         let rawOutput = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
         let clippedOutput: String
         if rawOutput.isEmpty {
-            clippedOutput = "(无标准输出 / 无错误输出)"
+            clippedOutput = tr(
+                "(no stdout / stderr output)",
+                "(无标准输出 / 无错误输出)"
+            )
         } else if rawOutput.count <= maxOutputChars {
             clippedOutput = rawOutput
         } else {
@@ -55,11 +61,19 @@ enum GeminiReplySender {
             let omitted = rawOutput.count - headCount - tailCount
             let head = rawOutput.prefix(headCount)
             let tail = rawOutput.suffix(tailCount)
-            clippedOutput = "\(head)\n\n... [中间省略 \(omitted) 字符，完整输出见 last-script-run.log] ...\n\n\(tail)"
+            let omissionMarker = tr(
+                "... [omitted \(omitted) characters in the middle; full output in last-script-run.log] ...",
+                "... [中间省略 \(omitted) 字符，完整输出见 last-script-run.log] ..."
+            )
+            clippedOutput = "\(head)\n\n\(omissionMarker)\n\n\(tail)"
         }
 
+        let header = tr(
+            "[Local Script Execution Result · \(statusTag)] Command: `\(cmdPreview)`",
+            "[本机脚本执行回传 · \(statusTag)] 命令：`\(cmdPreview)`"
+        )
         return """
-        [本机脚本执行回传 · \(statusTag)] 命令：`\(cmdPreview)`
+        \(header)
         ```text
         \(clippedOutput)
         ```
@@ -73,7 +87,7 @@ enum GeminiReplySender {
         targetWindowTitle: String? = nil
     ) async -> SendOutcome {
         guard AXIsProcessTrusted() else {
-            return .failed("缺少辅助功能权限")
+            return .failed(tr("Missing Accessibility permission", "缺少辅助功能权限"))
         }
         for _ in 0..<25 {
             if SharedInteractionLock.shared.tryAcquire("composer-send") {
@@ -82,13 +96,13 @@ enum GeminiReplySender {
             try? await Task.sleep(nanoseconds: 160_000_000)
         }
         guard SharedInteractionLock.shared.owner == "composer-send" else {
-            return .failed("剪贴板或输入框正忙，请稍后重试")
+            return .failed(tr("Clipboard or composer is busy; please retry", "剪贴板或输入框正忙，请稍后重试"))
         }
         defer { SharedInteractionLock.shared.release("composer-send") }
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: geminiBundleID)
             .filter { !$0.isTerminated }
         guard apps.count == 1, let app = apps.first else {
-            return .failed("未找到唯一的 Gemini 运行实例")
+            return .failed(tr("Unique running Gemini instance not found", "未找到唯一的 Gemini 运行实例"))
         }
 
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
@@ -99,10 +113,10 @@ enum GeminiReplySender {
             targetSessionID: targetSessionID,
             targetWindowTitle: targetWindowTitle
         ) else {
-            return .failed("未找到目标 Gemini 窗口")
+            return .failed(tr("Target Gemini window not found", "未找到目标 Gemini 窗口"))
         }
 
-        // Ensure we are back on the exact origin sidebar session if anything switched tabs!
+        // Ensure we are back on the exact origin sidebar session if anything switched tabs.
         if let targetSessionID {
             let sidebar = SidebarMatcher().snapshot(in: window)
             if let currentSelected = sidebar?.selected?.sessionID, currentSelected != targetSessionID {
@@ -113,7 +127,10 @@ enum GeminiReplySender {
                     let pb = NSPasteboard.general
                     pb.clearContents()
                     pb.setString(message, forType: .string)
-                    return .failed("当前已切离原会话，结果已复制到剪贴板以防发错窗口")
+                    return .failed(tr(
+                        "Switched away from origin session; copied output to clipboard to prevent posting to the wrong chat",
+                        "当前已切离原会话，结果已复制到剪贴板以防发错窗口"
+                    ))
                 }
             }
         }
@@ -127,7 +144,7 @@ enum GeminiReplySender {
         }
 
         guard let input = findComposerInput(in: window) else {
-            return .failed("未定位到 Gemini 底部聊天输入框")
+            return .failed(tr("Unable to locate Gemini chat composer input", "未定位到 Gemini 底部聊天输入框"))
         }
 
         let existingText = (AX.text(input, kAXValueAttribute) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -139,7 +156,7 @@ enum GeminiReplySender {
             return .draftProtectedCopiedToClipboard
         }
 
-        // Strategy 1: Silent native AXValue injection + AXPress on Send button (zero focus steal!).
+        // Strategy 1: Silent native AXValue injection + AXPress on Send button (zero focus steal).
         _ = AXUIElementSetAttributeValue(input, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         let setStatus = AXUIElementSetAttributeValue(input, kAXValueAttribute as CFString, message as CFTypeRef)
         if setStatus == .success {

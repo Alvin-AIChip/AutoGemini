@@ -65,7 +65,11 @@ func describeActions(_ element: AXUIElement) -> (String, Int) {
 }
 
 func fail(_ message: String) -> Never {
-    FileHandle.standardError.write(Data("\(message) 本次未生成报告，已有报告会保留。\n".utf8))
+    let suffix = axProbeTr(
+        "No report was generated for this run; existing reports were preserved.",
+        "本次未生成报告，已有报告会保留。"
+    )
+    FileHandle.standardError.write(Data("\(message) \(suffix)\n".utf8))
     exit(EXIT_FAILURE)
 }
 
@@ -113,8 +117,13 @@ func appendTree(_ window: AXUIElement, inspectPending: Bool, to report: inout [S
         case .leave(let node):
             if node == row {
                 let lines = rowNodes.map { report[$0.1 - 1] }
-                if lines.contains(where: { $0.contains("AXValue=\"正在等待输入\"") }),
-                   lines.contains(where: { $0.contains("AXIdentifier=\"tab_stop_允许\"") }) {
+                let hasWaiting = lines.contains {
+                    $0.contains("AXValue=\"正在等待输入\"") || $0.contains("AXValue=\"Waiting for input\"")
+                }
+                let hasAllow = lines.contains {
+                    $0.contains("AXIdentifier=\"tab_stop_允许\"") || $0.contains("AXIdentifier=\"tab_stop_Allow\"")
+                }
+                if hasWaiting, hasAllow {
                     for (element, line) in rowNodes {
                         readErrors += appendDetails(element, line: line, to: &details)
                     }
@@ -332,11 +341,17 @@ do {
 
 let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
 guard AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary) else {
-    fail("辅助功能权限未获授权。请在「系统设置 → 隐私与安全性 → 辅助功能」允许运行命令的终端应用，然后重新运行。")
+    fail(axProbeTr(
+        "Accessibility permission is not granted. Enable your terminal app under System Settings → Privacy & Security → Accessibility and rerun.",
+        "辅助功能权限未获授权。请在「系统设置 → 隐私与安全性 → 辅助功能」允许运行命令的终端应用，然后重新运行。"
+    ))
 }
 
 if !options.sidebarOnly {
-    print("辅助功能权限已通过。请切到 Gemini，触发授权弹窗并保持打开。")
+    print(axProbeTr(
+        "Accessibility permission granted. Switch to Gemini, trigger the authorization card, and keep it open.",
+        "辅助功能权限已通过。请切到 Gemini，触发授权弹窗并保持打开。"
+    ))
     for seconds in stride(from: 5, through: 1, by: -1) {
         print("\(seconds)…")
         fflush(stdout)
@@ -347,21 +362,34 @@ if !options.sidebarOnly {
 let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: geminiBundleID)
     .filter { !$0.isTerminated }
 guard let target = candidates.first else {
-    fail("未找到运行中的 Gemini 主客户端（\(geminiBundleID)）。请先打开 Gemini。")
+    fail(axProbeTr(
+        "No running Gemini main client (\(geminiBundleID)) found. Open Gemini first.",
+        "未找到运行中的 Gemini 主客户端（\(geminiBundleID)）。请先打开 Gemini。"
+    ))
 }
 guard candidates.count == 1 else {
-    let pids = candidates.map { String($0.processIdentifier) }.joined(separator: "、")
-    fail("找到多个 Gemini 主客户端实例（\(geminiBundleID)），请关闭多余的实例后重试。PID：\(pids)。")
+    let sep = axProbeIsEnglish() ? ", " : "、"
+    let pids = candidates.map { String($0.processIdentifier) }.joined(separator: sep)
+    fail(axProbeTr(
+        "Multiple Gemini main client instances (\(geminiBundleID)) found. Close extra instances and retry. PIDs: \(pids).",
+        "找到多个 Gemini 主客户端实例（\(geminiBundleID)），请关闭多余的实例后重试。PID：\(pids)。"
+    ))
 }
 
 let capturedAt = ISO8601DateFormatter().string(from: Date())
 let application = AXUIElementCreateApplication(target.processIdentifier)
 let (windowStatus, windowValue) = readAttribute(application, kAXWindowsAttribute)
 guard windowStatus == .success else {
-    fail("无法读取 Gemini 的 AXWindows（\(describeRead(windowStatus, windowValue))）。请确认 Gemini 窗口已打开。")
+    fail(axProbeTr(
+        "Unable to read Gemini AXWindows (\(describeRead(windowStatus, windowValue))). Ensure a Gemini window is open.",
+        "无法读取 Gemini 的 AXWindows（\(describeRead(windowStatus, windowValue))）。请确认 Gemini 窗口已打开。"
+    ))
 }
 guard let windows = windowValue as? [AXUIElement], !windows.isEmpty else {
-    fail("Gemini 未返回可读取的 AX 窗口。请确认 Gemini 窗口已打开。")
+    fail(axProbeTr(
+        "Gemini returned no readable AX windows. Ensure a Gemini window is open.",
+        "Gemini 未返回可读取的 AX 窗口。请确认 Gemini 窗口已打开。"
+    ))
 }
 
 let version = target.bundleURL.flatMap { Bundle(url: $0) }?
@@ -396,15 +424,27 @@ let output = directory.appendingPathComponent(outputName)
 do {
     try writeReport(report, to: output, tempPrefix: tempPrefix)
 } catch {
-    fail("报告写入失败（\(error.localizedDescription)）。")
+    fail(axProbeTr(
+        "Failed to write report (\(error.localizedDescription)).",
+        "报告写入失败（\(error.localizedDescription)）。"
+    ))
 }
 
 if options.sidebarOnly {
-    print("已保存 \(windows.count) 个窗口的侧栏 AX 树（脱敏，最多 \(options.maxRows) 行）：\(output.path)")
+    print(axProbeTr(
+        "Saved sidebar AX tree for \(windows.count) window(s) (redacted, up to \(options.maxRows) row(s)): \(output.path)",
+        "已保存 \(windows.count) 个窗口的侧栏 AX 树（脱敏，最多 \(options.maxRows) 行）：\(output.path)"
+    ))
 } else {
-    print("已保存 \(windows.count) 个窗口的 AX 树：\(output.path)")
+    print(axProbeTr(
+        "Saved AX tree for \(windows.count) window(s): \(output.path)",
+        "已保存 \(windows.count) 个窗口的 AX 树：\(output.path)"
+    ))
 }
 if readErrors > 0 {
-    FileHandle.standardError.write(Data("报告有 \(readErrors) 处读取异常，相关节点已标记。\n".utf8))
+    FileHandle.standardError.write(Data(axProbeTr(
+        "Report contains \(readErrors) read error(s); affected nodes were annotated.\n",
+        "报告有 \(readErrors) 处读取异常，相关节点已标记。\n"
+    ).utf8))
     exit(2)
 }

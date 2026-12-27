@@ -133,7 +133,7 @@ func extractMarkedLocalScripts(fromMarkdown markdown: String) -> [MarkedLocalScr
 }
 
 struct LocalScriptRules: Codable, Equatable {
-    static let iterationLimitChoices: [Int] = [5, 10, 25, 50, 0] // 0 == 不限轮数
+    static let iterationLimitChoices: [Int] = [5, 10, 25, 50, 0] // 0 == unlimited rounds
 
     var version: Int = 1
     var enabled: Bool = true
@@ -289,7 +289,14 @@ enum LocalScriptRunner {
         do {
             try process.run()
         } catch {
-            return LocalScriptResult(exitCode: -1, output: "无法启动 /bin/zsh：\(error.localizedDescription)", timedOut: false)
+            return LocalScriptResult(
+                exitCode: -1,
+                output: tr(
+                    "Failed to launch /bin/zsh: \(error.localizedDescription)",
+                    "无法启动 /bin/zsh：\(error.localizedDescription)"
+                ),
+                timedOut: false
+            )
         }
 
         let outputQueue = DispatchQueue(label: "GeminiAutoApprover.script-output")
@@ -317,12 +324,13 @@ enum LocalScriptRunner {
     private static func saveLog(command: String, result: LocalScriptResult) {
         let timestamp = AppLog.formatTimestamp(Date())
         let status = result.timedOut ? "TIMEOUT" : "EXIT \(result.exitCode)"
+        let emptyLabel = tr("(no output)", "(无输出)")
         let entry = """
         [\(timestamp)] \(status)
         --- COMMAND ---
         \(command)
         --- OUTPUT ---
-        \(result.output.isEmpty ? "(无输出)" : result.output)
+        \(result.output.isEmpty ? emptyLabel : result.output)
 
         """
         try? withPrivateDirectoryLock(logFileURL.deletingLastPathComponent()) {

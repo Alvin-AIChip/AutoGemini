@@ -26,9 +26,9 @@ final class StabilityTests: XCTestCase {
 
     func testTransientRetryClassificationCoversMissingControlsAndUnavailable() {
         XCTAssertTrue(GeminiMonitor.shouldRetryTransiently(.unavailable))
-        XCTAssertTrue(GeminiMonitor.shouldRetryTransiently(.manual("等待输入，未找到唯一确认卡片", sample: CardSample(controls: .missing))))
-        XCTAssertFalse(GeminiMonitor.shouldRetryTransiently(.manual("无法核验", sample: CardSample(controls: .ambiguous))))
-        XCTAssertFalse(GeminiMonitor.shouldRetryTransiently(.manual("无法核验", sample: CardSample(controls: .unreadable))))
+        XCTAssertTrue(GeminiMonitor.shouldRetryTransiently(.manual("Waiting for input, no card yet", sample: CardSample(controls: .missing))))
+        XCTAssertFalse(GeminiMonitor.shouldRetryTransiently(.manual("Ambiguous buttons", sample: CardSample(controls: .ambiguous))))
+        XCTAssertFalse(GeminiMonitor.shouldRetryTransiently(.manual("Unreadable card", sample: CardSample(controls: .unreadable))))
         XCTAssertFalse(GeminiMonitor.shouldRetryTransiently(.clear))
     }
 
@@ -58,37 +58,47 @@ final class StabilityTests: XCTestCase {
         monitor.stop()
     }
 
-    func testPressOutcomeDistinguishesSuccessFailureAndDryRunRetry() throws {
+    func testPressOutcomeDistinguishesSuccessFailureAndDryRunRetryInBothLanguages() throws {
         let dir = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
         let samples = CardSampleStore(directory: dir)
 
-        let liveMonitor = GeminiMonitor(samples: samples, dryRun: false)
-        let failed = liveMonitor.recordPressOutcome(canPress: true) { .cannotComplete }
-        XCTAssertFalse(failed.shouldRetry)
-        XCTAssertEqual(failed.outcome, "点击返回失败（\(AXError.cannotComplete.rawValue)）")
-        XCTAssertEqual(liveMonitor.issue, .pressFailed(AXError.cannotComplete.rawValue))
+        for lang in [AppLanguage.en, AppLanguage.zh] {
+            L10n.withLanguage(lang) {
+                let liveMonitor = GeminiMonitor(samples: samples, dryRun: false)
+                let failed = liveMonitor.recordPressOutcome(canPress: true) { .cannotComplete }
+                XCTAssertFalse(failed.shouldRetry)
+                XCTAssertEqual(
+                    failed.outcome,
+                    tr("Click failed (\(AXError.cannotComplete.rawValue))", "点击返回失败（\(AXError.cannotComplete.rawValue)）")
+                )
+                XCTAssertEqual(liveMonitor.issue, .pressFailed(AXError.cannotComplete.rawValue))
 
-        let liveSuccessMonitor = GeminiMonitor(samples: samples, dryRun: false)
-        _ = liveSuccessMonitor.recordPressOutcome(canPress: true) { .cannotComplete }
-        XCTAssertEqual(liveSuccessMonitor.issue, .pressFailed(AXError.cannotComplete.rawValue))
-        liveSuccessMonitor.clearPressIssueIfNeeded()
-        XCTAssertNil(liveSuccessMonitor.issue)
+                let liveSuccessMonitor = GeminiMonitor(samples: samples, dryRun: false)
+                _ = liveSuccessMonitor.recordPressOutcome(canPress: true) { .cannotComplete }
+                XCTAssertEqual(liveSuccessMonitor.issue, .pressFailed(AXError.cannotComplete.rawValue))
+                liveSuccessMonitor.clearPressIssueIfNeeded()
+                XCTAssertNil(liveSuccessMonitor.issue)
 
-        _ = liveSuccessMonitor.recordPressOutcome(canPress: true) { .cannotComplete }
-        XCTAssertEqual(liveSuccessMonitor.issue, .pressFailed(AXError.cannotComplete.rawValue))
-        let succeeded = liveSuccessMonitor.recordPressOutcome(canPress: true) { .success }
-        XCTAssertFalse(succeeded.shouldRetry)
-        XCTAssertEqual(succeeded.outcome, "已触发允许点击")
-        XCTAssertNil(liveSuccessMonitor.issue)
+                _ = liveSuccessMonitor.recordPressOutcome(canPress: true) { .cannotComplete }
+                XCTAssertEqual(liveSuccessMonitor.issue, .pressFailed(AXError.cannotComplete.rawValue))
+                let succeeded = liveSuccessMonitor.recordPressOutcome(canPress: true) { .success }
+                XCTAssertFalse(succeeded.shouldRetry)
+                XCTAssertEqual(succeeded.outcome, GeminiMonitor.triggeredAllowClickOutcome)
+                XCTAssertNil(liveSuccessMonitor.issue)
 
-        let dryRunMonitor = GeminiMonitor(samples: samples, dryRun: true)
-        let dryRunNotReady = dryRunMonitor.recordPressOutcome(canPress: false) { .success }
-        XCTAssertTrue(dryRunNotReady.shouldRetry)
-        let dryRunReady = dryRunMonitor.recordPressOutcome(canPress: true) { .cannotComplete }
-        XCTAssertFalse(dryRunReady.shouldRetry)
-        XCTAssertEqual(dryRunReady.outcome, "允许按钮可用 · 只读观察")
-        XCTAssertNil(dryRunMonitor.issue)
+                let dryRunMonitor = GeminiMonitor(samples: samples, dryRun: true)
+                let dryRunNotReady = dryRunMonitor.recordPressOutcome(canPress: false) { .success }
+                XCTAssertTrue(dryRunNotReady.shouldRetry)
+                let dryRunReady = dryRunMonitor.recordPressOutcome(canPress: true) { .cannotComplete }
+                XCTAssertFalse(dryRunReady.shouldRetry)
+                XCTAssertEqual(
+                    dryRunReady.outcome,
+                    tr("Allow button ready · Dry-Run", "允许按钮可用 · 只读观察")
+                )
+                XCTAssertNil(dryRunMonitor.issue)
+            }
+        }
     }
 
     func testAcceptedSidebarPressResultAcceptsSuccessAndAttributeUnsupported() {
@@ -152,7 +162,7 @@ final class StabilityTests: XCTestCase {
     }
 
     func testBackgroundPollRescuesMissingSchedulerTimer() {
-        let state = SchedulerState.switchingTo(targetID: "B", returnTo: "A", startedAt: .now)
+        let state = SchedulerState.switchingTo(targetID: "B", kind: .redFlag, returnTo: "A", chainCount: 1, startedAt: .now)
         for active in [true, false] {
             XCTAssertEqual(GeminiMonitor.shouldRunBackgroundPoll(
                 enabled: true, dryRun: false, isFrontmost: false,

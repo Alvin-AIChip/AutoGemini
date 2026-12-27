@@ -11,20 +11,22 @@ final class UnattendedTests: XCTestCase {
     }
 
     func testLastReturnMustLeaveAWakeupForFutureBackgroundWork() {
-        var now = ContinuousClock.now
-        var scheduler = ConversationScheduler(now: { now })
-        _ = tick(&scheduler, selected: "A", candidates: ["B"])
-        _ = tick(&scheduler, selected: "B")
-        _ = scheduler.markTargetApprovalTriggered()
-        _ = scheduler.finishTargetAttempt(.succeeded)
-        let landing = tick(&scheduler, selected: "A")
-        now += .seconds(5)
-        XCTAssertEqual(landing, .logAndScheduleCheck("已切回原会话", after: 0.5))
-        XCTAssertTrue(GeminiMonitor.shouldRunBackgroundPoll(
-            enabled: true, dryRun: false, isFrontmost: false, schedulerState: scheduler.state,
-            hasSchedulerTimer: true, now: now))
-        guard case .pressConversation("C", _) = tick(&scheduler, selected: "A", candidates: ["C"]) else {
-            return XCTFail("A new candidate should be eligible after five seconds")
+        L10n.withLanguage(.en) {
+            var now = ContinuousClock.now
+            var scheduler = ConversationScheduler(now: { now })
+            _ = tick(&scheduler, selected: "A", candidates: ["B"])
+            _ = tick(&scheduler, selected: "B")
+            _ = scheduler.markTargetApprovalTriggered()
+            _ = scheduler.finishTargetAttempt(.succeeded)
+            let landing = tick(&scheduler, selected: "A")
+            now += .seconds(5)
+            XCTAssertEqual(landing, .logAndScheduleCheck("Returned to origin session", after: 0.5))
+            XCTAssertTrue(GeminiMonitor.shouldRunBackgroundPoll(
+                enabled: true, dryRun: false, isFrontmost: false, schedulerState: scheduler.state,
+                hasSchedulerTimer: true, now: now))
+            guard case .pressConversation("C", _) = tick(&scheduler, selected: "A", candidates: ["C"]) else {
+                return XCTFail("A new candidate should be eligible after five seconds")
+            }
         }
     }
 
@@ -37,7 +39,7 @@ final class UnattendedTests: XCTestCase {
         _ = tick(&scheduler, selected: "A")
         XCTAssertEqual(scheduler.state, .idle)
         XCTAssertEqual(scheduler.emptyCardStreakCount(for: "B"), 0)
-        now += .seconds(3)
+        now += .seconds(4)
         let action = tick(&scheduler, selected: "A")
         if case .pressConversation = action { XCTFail("Already back at A") }
     }

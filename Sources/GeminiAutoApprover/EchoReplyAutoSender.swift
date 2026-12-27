@@ -10,6 +10,7 @@ enum EchoReplyMatcher {
     private static let zhNegationBeforeSendPattern = #"(?:不要|请勿|切勿|无需|不必|不用|别)[^\n，。；,;]{0,8}(?:复制|粘贴|回复|发给|发回|发我|发送)"#
     private static let enNegationBeforeSendPattern = #"(?:do\s+not|don't|no\s+need\s+to|never)\s+(?:copy|paste|reply|send)"#
 
+    // Target Gemini reply phrases requesting verbatim copy-back in Chinese and English.
     private static let zhSendBackKeywords: [String] = [
         "回复发给我",
         "粘贴回复",
@@ -57,10 +58,13 @@ enum EchoReplyMatcher {
         "本轮严禁直接删除",
         "输出一句提示：",
         "停下等我把命令发回给你",
+        "do not call any tools in this turn",
+        "let's simulate a two-phase",
     ]
 
     static func isMetaPromptInstruction(_ text: String) -> Bool {
-        metaPromptGuardPhrases.contains(where: { text.contains($0) })
+        let lowered = text.lowercased()
+        return metaPromptGuardPhrases.contains(where: { text.contains($0) || lowered.contains($0) })
     }
 
     static func hasBelowEchoCue(in text: String) -> Bool {
@@ -102,7 +106,7 @@ enum EchoReplyMatcher {
         return s
     }
 
-    /// Quick pre-filter to decide whether a row is worth inspecting / copy-button fallback.
+    /// Quick pre-filter to decide whether a row is worth inspecting or invoking the copy-button fallback.
     static func mightContainEchoRequest(_ rawText: String) -> Bool {
         guard !isMetaPromptInstruction(rawText) else { return false }
         let lowered = rawText.lowercased()
@@ -123,12 +127,12 @@ enum EchoReplyMatcher {
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
         let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
 
-        // 1. Explicit # gemini-ax:reply ... # gemini-ax:end marker block
+        // 1. Explicit # gemini-ax:reply ... # gemini-ax:end marker block.
         if let explicit = extractExplicitReplyBlock(from: lines) {
             return explicit
         }
 
-        // 2. Cue line ("copy/paste/reply below back to me") followed by code fence, URL(s), or standalone phrase
+        // 2. Cue line ("copy/paste/reply below back to me") followed by code fence, URL(s), or standalone phrase.
         for idx in lines.indices {
             let rawLine = lines[idx].trimmingCharacters(in: .whitespaces)
             guard !rawLine.isEmpty else { continue }
@@ -141,21 +145,26 @@ enum EchoReplyMatcher {
                 }
             }
 
-            // 3. Inline single-line URL or quoted phrase echo request
+            // 3. Inline single-line URL or quoted phrase echo request.
             if let inlinePayload = extractInlineEchoPayload(from: line) {
                 return inlinePayload
             }
         }
 
-        // 4. Fallback for AX node-split inline sentences (e.g. "请把下面这行网址" + AXLink("https://...") + "复制发给我")
+        // 4. Fallback for AX node-split inline sentences (e.g. prose + AXLink("https://...") + trailing send-back verb).
         for idx in lines.indices {
             let current = stripLeadingQuoteOrBullet(lines[idx])
             if let standaloneURL = parseStandaloneURL(current) {
                 let prev = idx > 0 ? stripLeadingQuoteOrBullet(lines[idx - 1]) : ""
                 let next = (idx + 1 < lines.count) ? stripLeadingQuoteOrBullet(lines[idx + 1]) : ""
                 let windowJoined = "\(prev) \(standaloneURL) \(next)"
-                if !hasNegationBeforeSend(windowJoined),
-                   zhSendBackKeywords.contains(where: { windowJoined.contains($0) }) {
+                let loweredJoined = windowJoined.lowercased()
+                let hasSendVerb = zhSendBackKeywords.contains(where: { windowJoined.contains($0) })
+                    || loweredJoined.contains("send back")
+                    || loweredJoined.contains("send it back")
+                    || loweredJoined.contains("send to me")
+                    || loweredJoined.contains("reply with")
+                if !hasNegationBeforeSend(windowJoined), hasSendVerb {
                     return standaloneURL
                 }
             }
@@ -202,17 +211,17 @@ enum EchoReplyMatcher {
         let lowered = line.lowercased()
         let endsWithColon = line.hasSuffix("：") || line.hasSuffix(":")
 
-        // Chinese cue check: must ask to send/reply back to Gemini AND point downward (下面/以下/下方 or trailing colon)
+        // Chinese cue check: must ask to send/reply back to Gemini AND point downward (下面/以下/下方 or trailing colon).
         let hasZhSendBack = zhSendBackKeywords.contains(where: { line.contains($0) })
         let hasZhBelow = zhBelowKeywords.contains(where: { line.contains($0) })
         if hasZhSendBack && (hasZhBelow || endsWithColon) {
-            // Make sure it isn't merely "如果在发给我的内容里包含以下错误：" conditional clause
+            // Exclude conditional clauses ("If the content you send contains the following error:").
             if !line.hasPrefix("如果") && !line.hasPrefix("若") {
                 return true
             }
         }
 
-        // English cue check: must combine send-back/reply-with intent + below/following/colon
+        // English cue check: must combine send-back/reply-with intent + below/following/colon.
         let hasEnSendBack = lowered.range(
             of: #"(?:reply\s+with|send\s+(?:it\s+|this\s+|that\s+|the\s+[\w\s]{1,24}\s+)?(?:back(?:\s+to\s+me)?|to\s+me)|paste\s+(?:it\s+|this\s+)?(?:back|in\s+your\s+reply)|copy[\s\w,]{0,40}(?:and\s+)?(?:reply|send\s+(?:it\s+)?(?:back|to\s+me)))"#,
             options: .regularExpression
@@ -229,7 +238,7 @@ enum EchoReplyMatcher {
         let trimmed = stripLeadingQuoteOrBullet(rawLine)
         guard !trimmed.isEmpty else { return nil }
 
-        // Unwrap [https://...](https://...) markdown link if Gemini rendered URL as link
+        // Unwrap [https://...](https://...) markdown link if Gemini rendered URL as link.
         if let mdRange = trimmed.range(of: markdownSameURLPattern, options: .regularExpression) {
             let matched = String(trimmed[mdRange])
             if let openParen = matched.lastIndex(of: "("),
@@ -284,7 +293,7 @@ enum EchoReplyMatcher {
         let rawFirstLine = lines[cursor].trimmingCharacters(in: .whitespaces)
         let firstLine = stripLeadingQuoteOrBullet(rawFirstLine)
 
-        // Case A: Fenced code block right below the cue
+        // Case A: Fenced code block right below the cue.
         if rawFirstLine.hasPrefix("```") || firstLine.hasPrefix("```") {
             var fenceLines: [String] = []
             var j = cursor + 1
@@ -303,7 +312,7 @@ enum EchoReplyMatcher {
             return nil
         }
 
-        // Case A2: Unfenced AX code-widget body (after skipping "bash" / "复制代码" header tokens)
+        // Case A2: Unfenced AX code-widget body (after skipping "bash" / "Copy code" header tokens).
         if skippedCodeWidgetHeader {
             var codeTokens: [String] = []
             var j = cursor
@@ -329,7 +338,7 @@ enum EchoReplyMatcher {
             }
         }
 
-        // Case B: 1..10 standalone URLs right below the cue
+        // Case B: 1..10 standalone URLs right below the cue.
         if let firstURL = parseStandaloneURL(firstLine) {
             var urls = [firstURL]
             var j = cursor + 1
@@ -346,7 +355,7 @@ enum EchoReplyMatcher {
             return urls.joined(separator: "\n")
         }
 
-        // Case C: Standalone single-line text/command/passphrase below the cue (<= 300 chars)
+        // Case C: Standalone single-line text/command/passphrase below the cue (<= 300 chars).
         guard !bareCodeHeaderTokens.contains(firstLine.lowercased()),
               !isExplanatoryContinuation(firstLine),
               firstLine.count <= 300 else {
@@ -366,7 +375,7 @@ enum EchoReplyMatcher {
     private static func extractInlineEchoPayload(from line: String) -> String? {
         guard !hasNegationBeforeSend(line) else { return nil }
 
-        // Inline URL echo: e.g. "只要把 https://example.com/bundle 复制发给我就行" / "Please send https://... back to me"
+        // Inline URL echo: e.g. "Please send https://example.com/bundle back to me" or localized equivalent.
         let hasSendBack = zhSendBackKeywords.contains(where: { line.contains($0) })
             || line.lowercased().contains("reply with")
             || line.lowercased().contains("send back")
@@ -380,7 +389,7 @@ enum EchoReplyMatcher {
             }
         }
 
-        // Inline quoted phrase echo: e.g. 请直接回复“确认导出”即可 / Please reply with "CONFIRM"
+        // Inline quoted phrase echo: e.g. Please reply with "CONFIRM" or localized equivalent.
         let patterns = [
             #"请(?:直接)?(?:原样)?回复[：:\s]*[“"`]([^”"`\n]{1,160})[”"`](?:\s*(?:即可|就行|以继续|来继续))?[。！!.]?$"#,
             #"(?i)please\s+reply\s+with\s+["“`']([^"”`'\n]{1,160})["”`']"#,
@@ -470,7 +479,10 @@ final class EchoReplyAutoSender {
         if !isSubEnabled {
             cancelInFlightSend()
         }
-        log(isSubEnabled ? "已开启「原样复制发回（URL/口令放行）」自动回送" : "已关闭「原样复制发回（URL/口令放行）」自动回送")
+        log(isSubEnabled
+            ? tr("Enabled automatic verbatim echo-back (URL / command / passphrase)", "已开启「原样复制发回（URL/口令放行）」自动回送")
+            : tr("Disabled automatic verbatim echo-back (URL / command / passphrase)", "已关闭「原样复制发回（URL/口令放行）」自动回送")
+        )
         onStateChange?()
     }
 
@@ -545,7 +557,7 @@ final class EchoReplyAutoSender {
     ]
 
     private func extractNodeString(_ node: AXUIElement, role: String) -> String? {
-        // Always prefer kAXURLAttribute on AXLink so smart link chips ("httpbin.org") resolve to full https:// URLs!
+        // Always prefer kAXURLAttribute on AXLink so smart link chips ("httpbin.org") resolve to full https:// URLs.
         if role == "AXLink" {
             let (st, val) = readAttribute(node, kAXURLAttribute)
             if st == .success, let url = val as? URL, !url.absoluteString.isEmpty {
@@ -576,7 +588,7 @@ final class EchoReplyAutoSender {
     private func logDiagnosticOnce(_ key: String, _ message: String) {
         guard lastDiagnosticKey != key else { return }
         lastDiagnosticKey = key
-        log("[自动回发·诊断] \(message)")
+        log(tr("[AutoEcho·Diag] \(message)", "[自动回发·诊断] \(message)"))
     }
 
     private func collectRowInfo(_ row: AXUIElement) -> RowInfo {
@@ -770,7 +782,7 @@ final class EchoReplyAutoSender {
         let hasBelowCueInRow = EchoReplyMatcher.hasBelowEchoCue(in: newestInfo.orderedText)
         let previousRow = (rowIdx + 1 < tailRows.count) ? tailRows[rowIdx + 1] : nil
         let preferredCopyTarget: (button: AXUIElement, isCodeWidgetOnly: Bool)? = {
-            // Only press reply-level copy-button ("复制回答"); never press code-widget buttons,
+            // Only press reply-level copy-button ("Copy response"); never press code-widget buttons,
             // as Gemini Desktop's code-widget button can open a macOS Save As ("gemini-code-...") sheet.
             if let replyBtn = newestInfo.replyCopyButton {
                 return (replyBtn, false)
@@ -802,12 +814,21 @@ final class EchoReplyAutoSender {
             let tailPreview = newestInfo.orderedText.replacingOccurrences(of: "\n", with: " ⏎ ").suffix(120)
             logDiagnosticOnce(
                 "no-payload|\(rowHash)",
-                "命中候选回复行(rowIdx=\(rowIdx), nodes=\(newestInfo.visitedNodes), hasCode=\(newestInfo.hasCodeWidget), belowCue=\(hasBelowCueInRow), copyBtn=\(preferredCopyTarget != nil))但未提取到回发内容，尾部文本：\(tailPreview)"
+                tr(
+                    "Matched candidate reply row (rowIdx=\(rowIdx), nodes=\(newestInfo.visitedNodes), hasCode=\(newestInfo.hasCodeWidget), belowCue=\(hasBelowCueInRow), copyBtn=\(preferredCopyTarget != nil)) without an extractable echo payload; tail: \(tailPreview)",
+                    "命中候选回复行(rowIdx=\(rowIdx), nodes=\(newestInfo.visitedNodes), hasCode=\(newestInfo.hasCodeWidget), belowCue=\(hasBelowCueInRow), copyBtn=\(preferredCopyTarget != nil))但未提取到回发内容，尾部文本：\(tailPreview)"
+                )
             )
             return false
         }
         guard !payload.contains("# gemini-ax:run") else {
-            logDiagnosticOnce("script-payload|\(rowHash)", "提取到的载荷包含 # gemini-ax:run，交由本机脚本接管模块处理")
+            logDiagnosticOnce(
+                "script-payload|\(rowHash)",
+                tr(
+                    "Extracted payload contains # gemini-ax:run; deferring to local script runner module",
+                    "提取到的载荷包含 # gemini-ax:run，交由本机脚本接管模块处理"
+                )
+            )
             return false
         }
         return dispatchEchoIfEligible(
@@ -875,7 +896,7 @@ final class EchoReplyAutoSender {
                 var resolved: String?
                 if let copied {
                     if isCodeWidgetOnly {
-                        // `code-widget-copy-button` copies ONLY the code body without surrounding prose!
+                        // `code-widget-copy-button` copies only the code body without surrounding prose.
                         if let direct = EchoReplyMatcher.extractEchoPayload(from: copied) {
                             resolved = direct
                         } else if hasBelowCueInRow {
@@ -892,7 +913,10 @@ final class EchoReplyAutoSender {
                     let clipSummary = copied.map { "len=\($0.count)" } ?? "nil"
                     self.logDiagnosticOnce(
                         "copy-empty|\(rowHash)",
-                        "已尝试点击复制按钮(codeOnly=\(isCodeWidgetOnly), belowCue=\(hasBelowCueInRow), clipboard=\(clipSummary))但未解析出有效回发载荷"
+                        tr(
+                            "Pressed copy button (codeOnly=\(isCodeWidgetOnly), belowCue=\(hasBelowCueInRow), clipboard=\(clipSummary)) without parsing a valid echo payload",
+                            "已尝试点击复制按钮(codeOnly=\(isCodeWidgetOnly), belowCue=\(hasBelowCueInRow), clipboard=\(clipSummary))但未解析出有效回发载荷"
+                        )
                     )
                     return
                 }
@@ -931,7 +955,10 @@ final class EchoReplyAutoSender {
         let preview = payload.count > 68 ? String(payload.prefix(68)) + "…" : payload.replacingOccurrences(of: "\n", with: " ")
 
         if dryRun {
-            log("[只读观察] 检测到 Gemini 请求原样复制发回内容：\(preview)")
+            log(tr(
+                "[Dry-Run] Detected Gemini verbatim echo-back request: \(preview)",
+                "[只读观察] 检测到 Gemini 请求原样复制发回内容：\(preview)"
+            ))
             return true
         }
 
@@ -939,9 +966,16 @@ final class EchoReplyAutoSender {
         onStateChange?()
         let configuredDelay = delayController.delaySeconds
         if configuredDelay > 0 {
-            log("[演示延迟] 检测到 Gemini 请求原样发回内容，将在 \(AutoActionDelayController.formatSeconds(configuredDelay)) 秒后自动注入并发送：\(preview)")
+            let sec = AutoActionDelayController.formatSeconds(configuredDelay)
+            log(tr(
+                "[Demo Delay] Detected Gemini verbatim echo-back request; sending in \(sec)s: \(preview)",
+                "[演示延迟] 检测到 Gemini 请求原样发回内容，将在 \(sec) 秒后自动注入并发送：\(preview)"
+            ))
         } else {
-            log("[自动回发] 检测到 Gemini 请求原样发回内容，正在自动注入并发送：\(preview)")
+            log(tr(
+                "[Auto-Echo] Detected Gemini verbatim echo-back request; injecting and sending: \(preview)",
+                "[自动回发] 检测到 Gemini 请求原样发回内容，正在自动注入并发送：\(preview)"
+            ))
         }
 
         sendTask?.cancel()
@@ -949,7 +983,10 @@ final class EchoReplyAutoSender {
             guard let self else { return }
             let keepGoing = await self.delayController.waitBeforeAutoAction(
                 token: "echo-reply",
-                actionTitle: "自动原样复制发回内容",
+                actionTitle: tr(
+                    "Auto-echo requested text back to Gemini",
+                    "自动原样复制发回内容"
+                ),
                 detail: preview
             )
             guard keepGoing, !Task.isCancelled, self.isRunning, self.isSubEnabled, self.canAct() else {
@@ -978,14 +1015,29 @@ final class EchoReplyAutoSender {
             case .sent:
                 self.currentStreak += 1
                 self.lastSendAt = Date()
-                log("[自动回发] 已按 Gemini 要求原样发回（连续第 \(self.currentStreak)/\(Self.defaultMaxStreak) 次）：\(preview)")
-                self.showToast(title: "已自动按要求复制发回 Gemini", subtitle: preview)
+                log(tr(
+                    "[Auto-Echo] Sent verbatim reply requested by Gemini (streak \(self.currentStreak)/\(Self.defaultMaxStreak)): \(preview)",
+                    "[自动回发] 已按 Gemini 要求原样发回（连续第 \(self.currentStreak)/\(Self.defaultMaxStreak) 次）：\(preview)"
+                ))
+                self.showToast(
+                    title: tr("Auto-Echoed Back to Gemini", "已自动按要求复制发回 Gemini"),
+                    subtitle: preview
+                )
                 self.onEchoSent?()
             case .draftProtectedCopiedToClipboard:
-                log("[自动回发] 输入框已有未发送草稿，待发回内容已复制到剪贴板：\(preview)")
-                self.showToast(title: "输入框有草稿 · 已复制到剪贴板", subtitle: preview)
+                log(tr(
+                    "[Auto-Echo] Unsent draft detected in composer; copied payload to clipboard instead: \(preview)",
+                    "[自动回发] 输入框已有未发送草稿，待发回内容已复制到剪贴板：\(preview)"
+                ))
+                self.showToast(
+                    title: tr("Draft Detected · Copied to Clipboard", "输入框有草稿 · 已复制到剪贴板"),
+                    subtitle: preview
+                )
             case .failed(let reason):
-                log("[自动回发] 自动发回未成功：\(reason)")
+                log(tr(
+                    "[Auto-Echo] Auto-echo send did not complete: \(reason)",
+                    "[自动回发] 自动发回未成功：\(reason)"
+                ))
             }
             self.onStateChange?()
         }

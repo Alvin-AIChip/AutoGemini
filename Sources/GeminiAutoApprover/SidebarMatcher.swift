@@ -8,8 +8,8 @@ enum SidebarAttentionKind: String, Equatable {
 
     var displayLabel: String {
         switch self {
-        case .redFlag: return "小红旗待审批"
-        case .blueDot: return "小蓝点新回复"
+        case .redFlag: return tr("Red-Flag (Needs Attention)", "小红旗待审批")
+        case .blueDot: return tr("Blue-Dot (Unread / Ready)", "小蓝点新回复")
         }
     }
 }
@@ -106,6 +106,7 @@ struct SidebarMatcher {
     static let defaultMaxOutlineSearchNodes = 256
     static let defaultMaxOutlineSearchDepth = 16
 
+    // Target Gemini Desktop sidebar unread/ready badge tokens (Chinese & English Gemini locales).
     private static let blueDotStandaloneTokens: Set<String> = [
         "未读",
         "unread",
@@ -115,6 +116,7 @@ struct SidebarMatcher {
         "completed",
     ]
 
+    // Target Gemini Desktop sidebar red-flag attention tokens (Chinese & English Gemini locales).
     private static let redFlagStandaloneTokens: Set<String> = [
         "需要注意",
         "needs attention",
@@ -158,11 +160,11 @@ struct SidebarMatcher {
             .filter { !$0.isEmpty }
         guard segments.count >= 2 else { return false }
 
-        // Trailing badge tokens after chat title: e.g. "<标题>，未读", "<Title>, Pinned, Unread", "“<标题>”，准备就绪"
+        // Trailing badge tokens after chat title: e.g. "<Title>, Pinned, Unread" or localized equivalents.
         if segments.dropFirst().contains(where: { blueDotStandaloneTokens.contains($0) }) {
             return true
         }
-        // Leading standalone unread prefix: e.g. "未读，<标题>" or "Unread, <Title>"
+        // Leading standalone unread prefix: e.g. "Unread, <Title>" or localized equivalent.
         if segments[0] == "未读" || segments[0] == "unread" {
             return true
         }

@@ -31,7 +31,16 @@ final class DelayedActionHandle {
 final class AutoActionDelayController {
     struct Preset: Equatable {
         let seconds: TimeInterval
-        let title: String
+        private let enTitle: String
+        private let zhTitle: String
+
+        var title: String { tr(enTitle, zhTitle) }
+
+        init(seconds: TimeInterval, enTitle: String, zhTitle: String) {
+            self.seconds = seconds
+            self.enTitle = enTitle
+            self.zhTitle = zhTitle
+        }
     }
 
     static let delayPreferenceKey = "GeminiAutoApprove.unifiedActionDelaySeconds"
@@ -39,14 +48,14 @@ final class AutoActionDelayController {
     static let maxDelaySeconds: TimeInterval = 60.0
 
     static let presets: [Preset] = [
-        Preset(seconds: 0.0, title: "0 秒（无延迟 · 极速响应）"),
-        Preset(seconds: 1.0, title: "1 秒"),
-        Preset(seconds: 1.5, title: "1.5 秒"),
-        Preset(seconds: 2.0, title: "2 秒（快节奏演示）"),
-        Preset(seconds: 3.0, title: "3 秒（推荐录屏讲解）"),
-        Preset(seconds: 5.0, title: "5 秒（从容口播讲解）"),
-        Preset(seconds: 8.0, title: "8 秒"),
-        Preset(seconds: 10.0, title: "10 秒"),
+        Preset(seconds: 0.0, enTitle: "0s (No Delay · Instant)", zhTitle: "0 秒（无延迟 · 极速响应）"),
+        Preset(seconds: 1.0, enTitle: "1s", zhTitle: "1 秒"),
+        Preset(seconds: 1.5, enTitle: "1.5s", zhTitle: "1.5 秒"),
+        Preset(seconds: 2.0, enTitle: "2s (Fast Demo Pace)", zhTitle: "2 秒（快节奏演示）"),
+        Preset(seconds: 3.0, enTitle: "3s (Recommended for Recording)", zhTitle: "3 秒（推荐录屏讲解）"),
+        Preset(seconds: 5.0, enTitle: "5s (Voiceover Pace)", zhTitle: "5 秒（从容口播讲解）"),
+        Preset(seconds: 8.0, enTitle: "8s", zhTitle: "8 秒"),
+        Preset(seconds: 10.0, enTitle: "10s", zhTitle: "10 秒"),
     ]
 
     private let defaults: UserDefaults?
@@ -61,6 +70,7 @@ final class AutoActionDelayController {
     private var activeHUDTotal: TimeInterval = 0
     private var activeHUDTitle: String = ""
     private var activeHUDDetail: String = ""
+    private var languageObserver: NSObjectProtocol?
 
     var onChanged: (() -> Void)?
 
@@ -83,6 +93,28 @@ final class AutoActionDelayController {
             self.showCountdownHUD = defaults.bool(forKey: Self.showHUDPreferenceKey)
         } else {
             self.showCountdownHUD = true
+        }
+
+        if !headlessMode {
+            self.languageObserver = NotificationCenter.default.addObserver(
+                forName: L10n.didChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self else { return }
+                if let deadline = self.activeHUDDeadline {
+                    let remaining = deadline.timeIntervalSinceNow
+                    if remaining > 0.04 {
+                        self.renderHUDFrame(remaining: remaining)
+                    }
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let languageObserver {
+            NotificationCenter.default.removeObserver(languageObserver)
         }
     }
 
@@ -125,14 +157,22 @@ final class AutoActionDelayController {
 
     var menuSummaryTitle: String {
         if delaySeconds <= 0 {
-            return "自动操作统一延迟 · 0 秒（极速无延迟）"
+            return tr(
+                "Auto-Action Delay · 0s (Instant)",
+                "自动操作统一延迟 · 0 秒（极速无延迟）"
+            )
         }
-        return "自动操作统一延迟 · \(Self.formatSeconds(delaySeconds)) 秒（录屏讲解）"
+        let sec = Self.formatSeconds(delaySeconds)
+        return tr(
+            "Auto-Action Delay · \(sec)s (Recording Mode)",
+            "自动操作统一延迟 · \(sec) 秒（录屏讲解）"
+        )
     }
 
     var statusBadge: String? {
         guard delaySeconds > 0 else { return nil }
-        return "⏱延迟 \(Self.formatSeconds(delaySeconds))s"
+        let sec = Self.formatSeconds(delaySeconds)
+        return tr("⏱Delay \(sec)s", "⏱延迟 \(sec)s")
     }
 
     func matchesPreset(_ presetSeconds: TimeInterval) -> Bool {
@@ -153,9 +193,16 @@ final class AutoActionDelayController {
         }
         if changed, !headlessMode {
             if normalized <= 0 {
-                log("已将自动操作统一延迟设为 0 秒（恢复极速无延迟响应）")
+                log(tr(
+                    "Set unified auto-action delay to 0s (instant response restored)",
+                    "已将自动操作统一延迟设为 0 秒（恢复极速无延迟响应）"
+                ))
             } else {
-                log("已将所有自动操作统一延迟设为 \(Self.formatSeconds(normalized)) 秒（录屏讲解模式）")
+                let sec = Self.formatSeconds(normalized)
+                log(tr(
+                    "Set unified auto-action delay to \(sec)s (screen-recording mode)",
+                    "已将所有自动操作统一延迟设为 \(sec) 秒（录屏讲解模式）"
+                ))
             }
         }
         onChanged?()
@@ -168,7 +215,10 @@ final class AutoActionDelayController {
             cancelAllCountdowns()
         }
         if !headlessMode {
-            log(showCountdownHUD ? "已开启自动操作延迟期间的顶部倒计时悬浮提示" : "已关闭自动操作延迟期间的顶部倒计时悬浮提示")
+            log(showCountdownHUD
+                ? tr("Enabled top countdown HUD during auto-action delay", "已开启自动操作延迟期间的顶部倒计时悬浮提示")
+                : tr("Disabled top countdown HUD during auto-action delay", "已关闭自动操作延迟期间的顶部倒计时悬浮提示")
+            )
         }
         onChanged?()
     }
@@ -176,15 +226,21 @@ final class AutoActionDelayController {
     func promptForCustomDelay() {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "设置自动操作统一延迟（录屏讲解）"
-        alert.informativeText = "输入所有自动操作（确认卡片点击、侧栏红旗/蓝点切换与切回、末尾「是 / Yes」确认、网址/口令原样回发、本机脚本自动执行与结果回送）触发前的统一等待秒数（0 ~ 60 秒，支持一位小数如 1.5、2.5）："
+        alert.messageText = tr(
+            "Set Unified Auto-Action Delay (Recording / Demo)",
+            "设置自动操作统一延迟（录屏讲解）"
+        )
+        alert.informativeText = tr(
+            "Enter the wait time in seconds before any automatic action fires (card approval, sidebar red-flag/blue-dot switching, trailing \"Yes\" clicks, URL/command echo-back, and local script execution & feedback). Range: 0–60s (supports one decimal place, e.g. 1.5 or 2.5):",
+            "输入所有自动操作（确认卡片点击、侧栏红旗/蓝点切换与切回、末尾「是 / Yes」确认、网址/口令原样回发、本机脚本自动执行与结果回送）触发前的统一等待秒数（0 ~ 60 秒，支持一位小数如 1.5、2.5）："
+        )
         alert.alertStyle = .informational
-        alert.addButton(withTitle: "确定")
-        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: tr("OK", "确定"))
+        alert.addButton(withTitle: tr("Cancel", "取消"))
 
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
         input.stringValue = Self.formatSeconds(delaySeconds)
-        input.placeholderString = "例如：3 或 2.5"
+        input.placeholderString = tr("e.g. 3 or 2.5", "例如：3 或 2.5")
         alert.accessoryView = input
         alert.window.initialFirstResponder = input
 
@@ -192,8 +248,11 @@ final class AutoActionDelayController {
         guard response == .alertFirstButtonReturn else { return }
         guard let parsed = Self.parseCustomInput(input.stringValue) else {
             let err = NSAlert()
-            err.messageText = "无效的延迟秒数"
-            err.informativeText = "请输入 0 到 60 之间的数字（例如 0、1.5、3、5）。"
+            err.messageText = tr("Invalid Delay Value", "无效的延迟秒数")
+            err.informativeText = tr(
+                "Please enter a number between 0 and 60 (for example: 0, 1.5, 3, or 5).",
+                "请输入 0 到 60 之间的数字（例如 0、1.5、3、5）。"
+            )
             err.alertStyle = .warning
             err.runModal()
             return
@@ -355,13 +414,22 @@ final class AutoActionDelayController {
         guard let hudPanel else { return }
         let clamped = max(0.1, remaining)
         let remText = String(format: "%.1f", clamped)
-        let title = "⏱ \(remText) 秒后\(activeHUDTitle)"
+        let title = tr(
+            "⏱ In \(remText)s: \(activeHUDTitle)",
+            "⏱ \(remText) 秒后\(activeHUDTitle)"
+        )
         let totalLabel = Self.formatSeconds(activeHUDTotal)
         let subtitle: String
         if activeHUDDetail.isEmpty {
-            subtitle = "AutoGemini · 录屏讲解统一延迟（\(totalLabel) 秒）"
+            subtitle = tr(
+                "AutoGemini · Unified Action Delay (\(totalLabel)s)",
+                "AutoGemini · 录屏讲解统一延迟（\(totalLabel) 秒）"
+            )
         } else {
-            subtitle = "\(activeHUDDetail) · 统一延迟 \(totalLabel)s"
+            subtitle = tr(
+                "\(activeHUDDetail) · Unified Delay \(totalLabel)s",
+                "\(activeHUDDetail) · 统一延迟 \(totalLabel)s"
+            )
         }
         let progress = activeHUDTotal > 0 ? CGFloat(max(0.0, min(1.0, remaining / activeHUDTotal))) : 0
         hudPanel.update(title: title, subtitle: subtitle, remainingRatio: progress)
@@ -374,7 +442,7 @@ private final class ActionDelayCountdownPanel: NSPanel {
     private let progressTrack = NSView()
     private let progressFill = NSView()
     private var fillWidthConstraint: NSLayoutConstraint?
-    private let panelWidth: CGFloat = 410
+    private let panelWidth: CGFloat = 430
     private let panelHeight: CGFloat = 72
     private var isShowing = false
 

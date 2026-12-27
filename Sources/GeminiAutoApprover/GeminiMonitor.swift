@@ -27,7 +27,10 @@ private final class Observation {
             Unmanaged<Observation>.fromOpaque(context).takeUnretainedValue().onEvent(name as String)
         }, &result)
         guard status == .success, let result else {
-            log("AXObserver 创建失败（\(status.rawValue)）")
+            log(tr(
+                "Failed to create AXObserver (\(status.rawValue))",
+                "AXObserver 创建失败（\(status.rawValue)）"
+            ))
             return nil
         }
         self.pid = pid
@@ -94,7 +97,10 @@ private final class Observation {
             }
             if reportFailures, result != .success, result != .notificationAlreadyRegistered,
                result != .notificationUnsupported {
-                log("订阅 \(entry.notification) 失败（\(result.rawValue)）")
+                log(tr(
+                    "Failed to subscribe to \(entry.notification) (\(result.rawValue))",
+                    "订阅 \(entry.notification) 失败（\(result.rawValue)）"
+                ))
             }
         }
     }
@@ -103,7 +109,10 @@ private final class Observation {
         let counts = (registered.count, requested.count)
         guard lastReportedCounts.map({ $0 != counts }) ?? true else { return }
         lastReportedCounts = counts
-        log("AXObserver PID \(pid)，订阅 \(counts.0)/\(counts.1)")
+        log(tr(
+            "AXObserver PID \(pid), subscriptions \(counts.0)/\(counts.1)",
+            "AXObserver PID \(pid)，订阅 \(counts.0)/\(counts.1)"
+        ))
     }
 
     deinit {
@@ -138,11 +147,20 @@ enum MonitorIssue: Equatable {
     var summary: String {
         switch self {
         case .accessibilityRevoked:
-            return "辅助功能权限已撤销，请重新授权"
+            return tr(
+                "Accessibility permission revoked; please re-authorize",
+                "辅助功能权限已撤销，请重新授权"
+            )
         case .pressFailed(let code):
-            return "点击返回失败（\(code)），请人工处理"
+            return tr(
+                "Click returned error (\(code)); manual action required",
+                "点击返回失败（\(code)），请人工处理"
+            )
         case .gateCapacityReached:
-            return "未解决会话已达上限（\(AttemptGate.historyLimit)）"
+            return tr(
+                "Unresolved session limit reached (\(AttemptGate.historyLimit))",
+                "未解决会话已达上限（\(AttemptGate.historyLimit)）"
+            )
         }
     }
 }
@@ -285,10 +303,17 @@ final class GeminiMonitor {
             let sidebar = targetWin.flatMap { self.sidebarMatcher.snapshot(in: $0) }
             let action = self.scheduler.finishTargetAttempt(
                 .succeeded,
-                customSuccessLog: "轮询会话末尾「是 / Yes」已自动点击，正在切回原会话"
+                customSuccessLog: tr(
+                    "Auto-clicked trailing \"Yes\" in polled session; returning to origin session",
+                    "轮询会话末尾「是 / Yes」已自动点击，正在切回原会话"
+                )
             )
             self.syncPinnedWindowAfterTick()
-            _ = self.executeSchedulerAction(action, sidebar: sidebar, reason: "追问点击完成")
+            _ = self.executeSchedulerAction(
+                action,
+                sidebar: sidebar,
+                reason: tr("Follow-up click complete", "追问点击完成")
+            )
         }
     }
 
@@ -302,13 +327,16 @@ final class GeminiMonitor {
             if expireIfNeeded() { return }
             issue = nil
             stop()
-            log("已暂停")
+            log(tr("Paused", "已暂停"))
             return
         }
         guard promptForTrust() else {
             issue = .accessibilityRevoked
             onStateChange?()
-            log("辅助功能权限缺失。请授权启动终端或应用，然后重新开启。")
+            log(tr(
+                "Missing Accessibility permission. Authorize AutoGemini (or your terminal) in System Settings and enable again.",
+                "辅助功能权限缺失。请授权启动终端或应用，然后重新开启。"
+            ))
             return
         }
         issue = nil
@@ -316,9 +344,15 @@ final class GeminiMonitor {
         startSession()
         startHealthTimer()
         onStateChange?()
-        log("开始监听（\(dryRun ? "只读观察" : "自动全量通过")） · \(duration.label)")
+        let modeLabel = dryRun
+            ? tr("Dry-Run", "只读观察")
+            : tr("Auto-Approve All", "自动全量通过")
+        log(tr(
+            "Started monitoring (\(modeLabel)) · \(duration.label)",
+            "开始监听（\(modeLabel)） · \(duration.label)"
+        ))
         subscribeToWorkspace()
-        reconcile(reason: "开启时扫描")
+        reconcile(reason: tr("Initial scan", "开启时扫描"))
     }
 
     func selectDuration(_ choice: MonitoringDuration) {
@@ -327,7 +361,10 @@ final class GeminiMonitor {
         duration = choice
         if enabled {
             startSession()
-            log("监听时长已改为 \(choice.label)")
+            log(tr(
+                "Monitoring duration changed to \(choice.label)",
+                "监听时长已改为 \(choice.label)"
+            ))
         }
         onStateChange?()
     }
@@ -354,7 +391,7 @@ final class GeminiMonitor {
     func expireIfNeeded() -> Bool {
         guard session?.hasExpired(at: clock.now) == true else { return false }
         stop()
-        log("运行时长已到，已自动暂停")
+        log(tr("Session duration elapsed; paused automatically", "运行时长已到，已自动暂停"))
         return true
     }
 
@@ -369,11 +406,14 @@ final class GeminiMonitor {
             ) {
                 if let observation = self.observation {
                     if observation.retryRegistrations() {
-                        self.scan(reason: "巡检恢复订阅")
+                        self.scan(reason: tr("Health check subscription recovery", "巡检恢复订阅"))
                         return
                     }
                 } else {
-                    self.reconcile(reason: "巡检重连", launchAttempt: Self.retryDelays.count)
+                    self.reconcile(
+                        reason: tr("Health check reconnect", "巡检重连"),
+                        launchAttempt: Self.retryDelays.count
+                    )
                     return
                 }
             }
@@ -388,7 +428,10 @@ final class GeminiMonitor {
                    hasSchedulerTimer: self.schedulerTimer?.isValid == true,
                    now: self.clock.now
                ) {
-                self.scan(reason: self.idleGate.isFrontmost ? "前台空闲侧栏轮询" : "后台定时侧栏轮询")
+                let pollReason = self.idleGate.isFrontmost
+                    ? tr("Frontmost idle sidebar poll", "前台空闲侧栏轮询")
+                    : tr("Background periodic sidebar poll", "后台定时侧栏轮询")
+                self.scan(reason: pollReason)
             }
         }
         healthTimer = timer
@@ -401,7 +444,10 @@ final class GeminiMonitor {
         guard isTrusted() else {
             stop()
             issue = .accessibilityRevoked
-            log("辅助功能权限已被撤销，已自动暂停监听，请重新授权后开启")
+            log(tr(
+                "Accessibility permission was revoked; paused monitoring automatically. Please re-authorize and re-enable.",
+                "辅助功能权限已被撤销，已自动暂停监听，请重新授权后开启"
+            ))
             onStateChange?()
             return false
         }
@@ -449,7 +495,7 @@ final class GeminiMonitor {
                 if name == NSWorkspace.didDeactivateApplicationNotification, !self.dryRun {
                     self.scheduleSchedulerCheck(after: 0.3)
                 }
-                self.reconcile(reason: "Gemini 生命周期")
+                self.reconcile(reason: tr("Gemini lifecycle", "Gemini 生命周期"))
             }
         }
     }
@@ -469,7 +515,12 @@ final class GeminiMonitor {
         pendingEvents.removeAll()
         scanRetry.reset()
         lastBackgroundCandidateSummary = ""
-        if let observation { log("已释放 Gemini PID \(observation.pid) 的 AXObserver") }
+        if let observation {
+            log(tr(
+                "Released AXObserver for Gemini PID \(observation.pid)",
+                "已释放 Gemini PID \(observation.pid) 的 AXObserver"
+            ))
+        }
         observation = nil
     }
 
@@ -483,7 +534,10 @@ final class GeminiMonitor {
         let apps = runningGeminiApplications()
         guard apps.count == 1, let app = apps.first else {
             detach()
-            status(apps.isEmpty ? "等待 Gemini 启动" : "有多个 Gemini 主客户端实例，等待唯一实例")
+            status(apps.isEmpty
+                ? tr("Waiting for Gemini to launch", "等待 Gemini 启动")
+                : tr("Multiple Gemini main client instances detected; waiting for a single instance", "有多个 Gemini 主客户端实例，等待唯一实例")
+            )
             return
         }
         let pid = app.processIdentifier
@@ -504,7 +558,10 @@ final class GeminiMonitor {
             self?.scheduleScan($0)
         }) else {
             guard launchAttempt < Self.retryDelays.count else {
-                status("Gemini AXObserver 尚未就绪，等待巡检或应用激活")
+                status(tr(
+                    "Gemini AXObserver not ready yet; waiting for health check or app activation",
+                    "Gemini AXObserver 尚未就绪，等待巡检或应用激活"
+                ))
                 return
             }
             let work = DispatchWorkItem { [weak self] in
@@ -540,10 +597,13 @@ final class GeminiMonitor {
                   !self.expireIfNeeded() else { return }
             self.registrationRetry = nil
             if observation.retryRegistrations() {
-                self.scan(reason: "订阅恢复")
+                self.scan(reason: tr("Subscription recovered", "订阅恢复"))
             }
             if observation.needsRegistrationRetry, self.registrationRetryCount == delays.count {
-                log("Gemini PID \(observation.pid) 仍有通知未就绪，等待巡检或应用激活")
+                log(tr(
+                    "Gemini PID \(observation.pid) still has pending AX notifications; waiting for health check or activation",
+                    "Gemini PID \(observation.pid) 仍有通知未就绪，等待巡检或应用激活"
+                ))
             }
             self.scheduleRegistrationRetry(for: observation)
         }
@@ -587,7 +647,7 @@ final class GeminiMonitor {
             if windows.contains(pinned) {
                 return pinned
             }
-            // The window that was running sidebar polling was closed; reset scheduler cleanly
+            // The window that was running sidebar polling was closed; reset scheduler cleanly.
             scheduler.reset()
             pinnedScheduleWindow = nil
         }
@@ -674,21 +734,25 @@ final class GeminiMonitor {
         onStateChange?()
     }
 
+    static var triggeredAllowClickOutcome: String {
+        tr("Triggered Allow click", "已触发允许点击")
+    }
+
     func recordPressOutcome(canPress: Bool, pressAction: () -> AXError) -> (outcome: String, shouldRetry: Bool) {
         if !canPress {
-            return ("允许按钮暂不可用，等待重试", true)
+            return (tr("Allow button temporarily unavailable; waiting to retry", "允许按钮暂不可用，等待重试"), true)
         }
         if dryRun {
-            return ("允许按钮可用 · 只读观察", false)
+            return (tr("Allow button ready · Dry-Run", "允许按钮可用 · 只读观察"), false)
         }
         let pressResult = pressAction()
         if pressResult == .success {
             clearPressIssueIfNeeded()
-            return ("已触发允许点击", false)
+            return (Self.triggeredAllowClickOutcome, false)
         }
         issue = .pressFailed(pressResult.rawValue)
         onStateChange?()
-        return ("点击返回失败（\(pressResult.rawValue)）", false)
+        return (tr("Click failed (\(pressResult.rawValue))", "点击返回失败（\(pressResult.rawValue)）"), false)
     }
 
     private func buildPollCandidates(
@@ -765,7 +829,7 @@ final class GeminiMonitor {
                 app: app,
                 sidebar: sidebar,
                 isScheduledWindow: false,
-                reason: "\(reason)·副窗口直批"
+                reason: tr("\(reason)·SecondaryWindow", "\(reason)·副窗口直批")
             )
         }
     }
@@ -803,19 +867,21 @@ final class GeminiMonitor {
         )
         scheduleRegistrationRetry(for: observation)
         guard observation.hasSubscriptions else {
-            let message = observation.needsRegistrationRetry ? "等待 Gemini 辅助功能通知就绪" : "Gemini 当前没有可用的辅助功能通知"
+            let message = observation.needsRegistrationRetry
+                ? tr("Waiting for Gemini accessibility notifications to become ready", "等待 Gemini 辅助功能通知就绪")
+                : tr("Gemini currently exposes no usable accessibility notifications", "Gemini 当前没有可用的辅助功能通知")
             status(message, reason: reason)
             return
         }
 
         guard let primaryWin = resolveScheduledOrPrimaryWindow(in: windows),
               let primaryCtx = windowContexts.first(where: { $0.window == primaryWin }) else {
-            status("未定位到 Gemini 活动窗口", reason: reason)
-            scheduleTransientRetry("窗口补扫")
+            status(tr("Unable to locate active Gemini window", "未定位到 Gemini 活动窗口"), reason: reason)
+            scheduleTransientRetry(tr("Window retry scan", "窗口补扫"))
             return
         }
 
-        // First, approve any visible pending inline cards in OTHER open Gemini windows in-place (zero tab switching!)
+        // First, approve any visible pending inline cards in OTHER open Gemini windows in-place (zero tab switching).
         for ctx in windowContexts where ctx.window != primaryWin {
             if let tr = ctx.transcript {
                 processSecondaryWindowInPlace(
@@ -836,7 +902,10 @@ final class GeminiMonitor {
             if summaryKey != lastBackgroundCandidateSummary {
                 lastBackgroundCandidateSummary = summaryKey
                 if redCount > 0 || blueCount > 0 {
-                    log("[\(reason)] 检测到侧栏候选会话（小红旗：\(redCount)，小蓝点：\(blueCount)，仅观察）")
+                    log(tr(
+                        "[\(reason)] Detected sidebar candidate sessions (Red Flags: \(redCount), Blue Dots: \(blueCount), Dry-Run only)",
+                        "[\(reason)] 检测到侧栏候选会话（小红旗：\(redCount)，小蓝点：\(blueCount)，仅观察）"
+                    ))
                 }
             }
         } else {
@@ -844,8 +913,8 @@ final class GeminiMonitor {
         }
 
         guard let transcript = primaryCtx.transcript else {
-            status("未定位到 Gemini 活动消息列表", reason: reason)
-            scheduleTransientRetry("消息列表补扫")
+            status(tr("Unable to locate active Gemini message list", "未定位到 Gemini 活动消息列表"), reason: reason)
+            scheduleTransientRetry(tr("Message list retry scan", "消息列表补扫"))
             return
         }
         let conversation = Conversation(
@@ -862,7 +931,7 @@ final class GeminiMonitor {
         } else {
             hasActiveCard = false
             if case .unavailable = result {
-                // Keep staged card approval intact across transient AX unavailable hiccups
+                // Keep staged card approval intact across transient AX unavailable hiccups.
             } else {
                 cancelStagedCardApproval(for: primaryWin)
             }
@@ -873,7 +942,10 @@ final class GeminiMonitor {
                 cancelPendingSidebarPress()
                 scheduler.reset()
                 syncPinnedWindowAfterTick()
-                log("[\(reason)] [演示延迟] 检测到用户正在操作，已取消延迟中的侧栏会话切换")
+                log(tr(
+                    "[\(reason)] [Demo Delay] User interaction detected; cancelled delayed sidebar session switch",
+                    "[\(reason)] [演示延迟] 检测到用户正在操作，已取消延迟中的侧栏会话切换"
+                ))
             } else if case .switchingTo(_, _, let returnTo, 1, _) = scheduler.state,
                       hasActiveCard || sidebar?.selected?.sessionID != returnTo {
                 cancelPendingSidebarPress()
@@ -912,8 +984,8 @@ final class GeminiMonitor {
 
         switch result {
         case .unavailable:
-            status("消息树暂不可读", reason: reason)
-            scheduleTransientRetry("消息树补扫")
+            status(tr("Message tree temporarily unreadable", "消息树暂不可读"), reason: reason)
+            scheduleTransientRetry(tr("Message tree retry scan", "消息树补扫"))
         case .clear:
             scanRetry.reset()
             if let previous = gate.previous(in: conversation) {
@@ -922,13 +994,18 @@ final class GeminiMonitor {
                       AX.text(primaryWin, kAXTitleAttribute) == conversation.title,
                       matcher.transcript(in: primaryWin)?.list == transcript.list,
                       enabled, !expireIfNeeded() else {
-                    status("原卡片结束状态未确认", reason: reason)
+                    status(tr("Previous card retirement not yet confirmed", "原卡片结束状态未确认"), reason: reason)
                     return
                 }
                 gate.clear(in: conversation)
                 updateCapacityIssue(for: gate)
                 clearPressIssueIfNeeded()
-                status(dryRun ? "卡片结束等待确认 · 只读观察" : "卡片结束等待确认", reason: reason)
+                status(
+                    dryRun
+                        ? tr("Card retired · Dry-Run", "卡片结束等待确认 · 只读观察")
+                        : tr("Card retired", "卡片结束等待确认"),
+                    reason: reason
+                )
                 if scheduler.isAwaitingRetirement(for: conversation.sessionID) {
                     let returnAction = scheduler.finishTargetAttempt(.succeeded)
                     syncPinnedWindowAfterTick(activeWindow: primaryWin)
@@ -936,12 +1013,12 @@ final class GeminiMonitor {
                 }
                 return
             }
-            status("当前消息无待确认卡片", reason: reason)
+            status(tr("No pending confirmation card in current message", "当前消息无待确认卡片"), reason: reason)
         case .manual(let message, let sample):
             if let sample { samples.record(sample) }
             status(message, reason: reason)
             if Self.shouldRetryTransiently(result) {
-                scheduleTransientRetry("卡片挂载补扫")
+                scheduleTransientRetry(tr("Card mount retry scan", "卡片挂载补扫"))
             } else {
                 scanRetry.reset()
                 if scheduler.isAwaitingCard(for: conversation.sessionID) {
@@ -972,7 +1049,7 @@ final class GeminiMonitor {
         let timer = Timer(timeInterval: max(0.05, delay), repeats: false) { [weak self] _ in
             guard let self else { return }
             self.schedulerTimer = nil
-            self.scan(reason: "侧栏轮询复查")
+            self.scan(reason: tr("Sidebar poll recheck", "侧栏轮询复查"))
         }
         schedulerTimer = timer
         RunLoop.main.add(timer, forMode: .common)
@@ -986,7 +1063,10 @@ final class GeminiMonitor {
         reason: String
     ) -> Bool {
         guard let button = sidebar?.button(for: sessionID), AX.canPress(button) else {
-            log("[\(reason)] 侧栏目标会话按钮暂不可用，已中止本轮轮询")
+            log(tr(
+                "[\(reason)] Target sidebar session button unavailable; aborted current poll round",
+                "[\(reason)] 侧栏目标会话按钮暂不可用，已中止本轮轮询"
+            ))
             if let retryAfter = scheduler.handlePressFailure() {
                 syncPinnedWindowAfterTick()
                 scheduleSchedulerCheck(after: retryAfter)
@@ -996,7 +1076,10 @@ final class GeminiMonitor {
         log("[\(reason)] \(message)")
         let pressResult = AX.press(button)
         if !Self.isAcceptedSidebarPressResult(pressResult) {
-            log("[\(reason)] 侧栏切换点击失败（\(pressResult.rawValue)），已中止本轮轮询")
+            log(tr(
+                "[\(reason)] Sidebar switch click failed (\(pressResult.rawValue)); aborted current poll round",
+                "[\(reason)] 侧栏切换点击失败（\(pressResult.rawValue)），已中止本轮轮询"
+            ))
             if let retryAfter = scheduler.handlePressFailure() {
                 syncPinnedWindowAfterTick()
                 scheduleSchedulerCheck(after: retryAfter)
@@ -1029,7 +1112,10 @@ final class GeminiMonitor {
         case .pressConversation(let sessionID, let message):
             guard !dryRun else { return false }
             guard let button = sidebar?.button(for: sessionID), AX.canPress(button) else {
-                log("[\(reason)] 侧栏目标会话按钮暂不可用，已中止本轮轮询")
+                log(tr(
+                    "[\(reason)] Target sidebar session button unavailable; aborted current poll round",
+                    "[\(reason)] 侧栏目标会话按钮暂不可用，已中止本轮轮询"
+                ))
                 if let retryAfter = scheduler.handlePressFailure() {
                     syncPinnedWindowAfterTick()
                     scheduleSchedulerCheck(after: retryAfter)
@@ -1052,16 +1138,24 @@ final class GeminiMonitor {
             let detail: String
             switch scheduler.state {
             case .switchingTo(_, let kind, _, let hops, _):
-                actionTitle = hops > 1 ? "自动连跳至下一个侧栏\(kind.displayLabel)会话" : "自动切换至侧栏\(kind.displayLabel)会话"
-                detail = hops > 1 ? "突发连续轮询第 \(hops) 跳" : "侧栏后台会话巡检"
+                actionTitle = hops > 1
+                    ? tr("Auto-chain to next sidebar \(kind.displayLabel) session", "自动连跳至下一个侧栏\(kind.displayLabel)会话")
+                    : tr("Auto-switch to sidebar \(kind.displayLabel) session", "自动切换至侧栏\(kind.displayLabel)会话")
+                detail = hops > 1
+                    ? tr("Burst chained poll hop #\(hops)", "突发连续轮询第 \(hops) 跳")
+                    : tr("Background sidebar session inspection", "侧栏后台会话巡检")
             case .returningTo:
-                actionTitle = "自动切回原会话"
+                actionTitle = tr("Auto-return to origin session", "自动切回原会话")
                 detail = message
             default:
-                actionTitle = "自动切换侧栏会话"
+                actionTitle = tr("Auto-switch sidebar session", "自动切换侧栏会话")
                 detail = message
             }
-            log("[\(reason)] [演示延迟] \(message)（将在 \(AutoActionDelayController.formatSeconds(actionDelay)) 秒后执行切换）")
+            let sec = AutoActionDelayController.formatSeconds(actionDelay)
+            log(tr(
+                "[\(reason)] [Demo Delay] \(message) (switching in \(sec)s)",
+                "[\(reason)] [演示延迟] \(message)（将在 \(sec) 秒后执行切换）"
+            ))
 
             if let handle = delayController.scheduleDelayedAction(
                 token: "sidebar-press",
@@ -1074,7 +1168,10 @@ final class GeminiMonitor {
                         return
                     }
                     guard !self.idleGate.isUserActivelyUsingGemini else {
-                        log("[演示延迟] 检测到用户正在操作，已中止即将执行的侧栏会话切换")
+                        log(tr(
+                            "[Demo Delay] User interaction detected; aborted pending sidebar session switch",
+                            "[演示延迟] 检测到用户正在操作，已中止即将执行的侧栏会话切换"
+                        ))
                         self.scheduler.reset()
                         self.syncPinnedWindowAfterTick()
                         return
@@ -1103,7 +1200,7 @@ final class GeminiMonitor {
                                 || openElsewhere {
                                 self.scheduler.reset()
                                 self.syncPinnedWindowAfterTick()
-                                self.scan(reason: "侧栏切换前状态变更重检")
+                                self.scan(reason: tr("Pre-switch state change recheck", "侧栏切换前状态变更重检"))
                                 return
                             }
                         }
@@ -1112,7 +1209,7 @@ final class GeminiMonitor {
                             sessionID: sessionID,
                             message: message,
                             sidebar: freshSidebar,
-                            reason: "\(reason)·延迟到期"
+                            reason: tr("\(reason)·DelayElapsed", "\(reason)·延迟到期")
                         )
                     } else if case .returningTo = self.scheduler.state {
                         self.scheduler.refreshPendingTransitionStart()
@@ -1120,7 +1217,7 @@ final class GeminiMonitor {
                             sessionID: sessionID,
                             message: message,
                             sidebar: freshSidebar,
-                            reason: "\(reason)·延迟到期"
+                            reason: tr("\(reason)·DelayElapsed", "\(reason)·延迟到期")
                         )
                     }
                 }
@@ -1147,30 +1244,39 @@ final class GeminiMonitor {
     ) {
         let canPress = AX.canPress(current.button)
         guard enabled, !expireIfNeeded() else { return }
-        let result = recordPressOutcome(canPress: canPress) { AX.press(current.button) }
+        var didTriggerSuccess = false
+        let result = recordPressOutcome(canPress: canPress) {
+            let err = AX.press(current.button)
+            if err == .success {
+                didTriggerSuccess = true
+            }
+            return err
+        }
         if result.shouldRetry {
             status(result.outcome, reason: reason)
-            scheduleTransientRetry("按钮就绪补扫")
+            scheduleTransientRetry(tr("Button readiness retry scan", "按钮就绪补扫"))
             return
         }
         scanRetry.reset()
         gate.record(current, in: conversation)
         let outcome = result.outcome
-        let category = permission.category?.label ?? "未归类"
-        let displayCategory = permission.category == .mcp && permission.evidence == .cardText ? "\(category)（候选）" : category
-        var fields = ["待确认卡片 · \(displayCategory)"]
-        fields.append("依据：\(permission.evidence.rawValue)")
+        let category = permission.category?.label ?? tr("Unclassified", "未归类")
+        let displayCategory = permission.category == .mcp && permission.evidence == .cardText
+            ? tr("\(category) (candidate)", "\(category)（候选）")
+            : category
+        var fields = [tr("Pending Card · \(displayCategory)", "待确认卡片 · \(displayCategory)")]
+        fields.append(tr("Evidence: \(permission.evidence.label)", "依据：\(permission.evidence.label)"))
         if let provider = permission.provider {
             fields.append(provider)
         } else if permission.category == .mcp {
-            fields.append("来源未核实")
+            fields.append(tr("Source unverified", "来源未核实"))
         }
         if let operation = permission.operation { fields.append(operation) }
-        fields.append("参数：\(permission.parameters.rawValue)")
+        fields.append(tr("Parameters: \(permission.parameters.label)", "参数：\(permission.parameters.label)"))
         fields.append(outcome)
         status(fields.joined(separator: " · "), reason: reason, alwaysLog: true)
         if isScheduledWindow, scheduler.isAwaitingCard(for: conversation.sessionID) {
-            if outcome == "已触发允许点击" {
+            if didTriggerSuccess {
                 let awaitAction = scheduler.markTargetApprovalTriggered()
                 syncPinnedWindowAfterTick(activeWindow: targetWindow)
                 _ = executeSchedulerAction(awaitAction, sidebar: sidebar, reason: reason)
@@ -1197,10 +1303,16 @@ final class GeminiMonitor {
             cancelStagedCardApproval(for: targetWindow)
             switch blockReason {
             case .alreadyAttempted, .sameRowRedraw:
-                status("跳过已观察卡片或身份不明确的后续卡片", reason: reason)
+                status(tr(
+                    "Skipped already-observed card or follow-up card with ambiguous identity",
+                    "跳过已观察卡片或身份不明确的后续卡片"
+                ), reason: reason)
             case .capacityReached:
                 updateCapacityIssue(for: gate)
-                status("未解决会话已达上限（\(AttemptGate.historyLimit)），为防重复点击已暂停处理新会话", reason: reason)
+                status(tr(
+                    "Unresolved session limit reached (\(AttemptGate.historyLimit)); paused new sessions to prevent duplicate clicks",
+                    "未解决会话已达上限（\(AttemptGate.historyLimit)），为防重复点击已暂停处理新会话"
+                ), reason: reason)
             }
             if isScheduledWindow, scheduler.isAwaitingCard(for: conversation.sessionID) {
                 let returnAction = scheduler.finishTargetAttempt(.needsManualAttention)
@@ -1211,7 +1323,7 @@ final class GeminiMonitor {
         }
         let cooldown = gate.cooldownRemaining
         if cooldown > 0 {
-            scheduleScan("冷却结束", delay: cooldown + 0.025)
+            scheduleScan(tr("Cooldown elapsed", "冷却结束"), delay: cooldown + 0.025)
             return
         }
         guard orderedWindows(of: app).contains(targetWindow),
@@ -1220,8 +1332,8 @@ final class GeminiMonitor {
               case .pending(let current, let reread, _, _) = matcher.scan(transcript),
               current == card, reread == content else {
             cancelStagedCardApproval(for: targetWindow)
-            status("卡片二次校验未通过", reason: reason)
-            scheduleTransientRetry("二次校验补扫")
+            status(tr("Card second-read verification failed", "卡片二次校验未通过"), reason: reason)
+            scheduleTransientRetry(tr("Second-read retry scan", "二次校验补扫"))
             return
         }
         let previousIsRetired = gate.previous(in: conversation).map {
@@ -1229,7 +1341,10 @@ final class GeminiMonitor {
         } ?? true
         guard gate.permits(current, in: conversation, previousIsRetired: previousIsRetired) else {
             cancelStagedCardApproval(for: targetWindow)
-            status("上一条消息的确认状态不明，当前卡片需人工确认", reason: reason)
+            status(tr(
+                "Previous message retirement state unclear; manual confirmation required for current card",
+                "上一条消息的确认状态不明，当前卡片需人工确认"
+            ), reason: reason)
             if isScheduledWindow, scheduler.isAwaitingCard(for: conversation.sessionID) {
                 let returnAction = scheduler.finishTargetAttempt(.needsManualAttention)
                 syncPinnedWindowAfterTick(activeWindow: targetWindow)
@@ -1240,8 +1355,8 @@ final class GeminiMonitor {
         guard orderedWindows(of: app).contains(targetWindow),
               AX.text(targetWindow, kAXTitleAttribute) == conversation.title else {
             cancelStagedCardApproval(for: targetWindow)
-            status("卡片二次校验未通过", reason: reason)
-            scheduleTransientRetry("二次校验补扫")
+            status(tr("Card second-read verification failed", "卡片二次校验未通过"), reason: reason)
+            scheduleTransientRetry(tr("Second-read retry scan", "二次校验补扫"))
             return
         }
 
@@ -1267,15 +1382,24 @@ final class GeminiMonitor {
             cancelStagedCardApproval(for: targetWindow)
         }
 
-        let category = permission.category?.label ?? "未归类"
-        let displayCategory = permission.category == .mcp && permission.evidence == .cardText ? "\(category)（候选）" : category
+        let category = permission.category?.label ?? tr("Unclassified", "未归类")
+        let displayCategory = permission.category == .mcp && permission.evidence == .cardText
+            ? tr("\(category) (candidate)", "\(category)（候选）")
+            : category
         let hudDetail = [displayCategory, permission.operation].compactMap { $0 }.joined(separator: " · ")
         let token = "card-\(CFHash(targetWindow))"
-        log("[\(reason)] [演示延迟] 检测到待确认卡片（\(displayCategory) · \(content.confirmLabel)），将在 \(AutoActionDelayController.formatSeconds(actionDelay)) 秒后自动点击")
+        let sec = AutoActionDelayController.formatSeconds(actionDelay)
+        log(tr(
+            "[\(reason)] [Demo Delay] Detected pending card (\(displayCategory) · \(content.confirmLabel)); auto-clicking in \(sec)s",
+            "[\(reason)] [演示延迟] 检测到待确认卡片（\(displayCategory) · \(content.confirmLabel)），将在 \(sec) 秒后自动点击"
+        ))
 
         if let handle = delayController.scheduleDelayedAction(
             token: token,
-            actionTitle: "自动点击确认卡片「\(content.confirmLabel)」",
+            actionTitle: tr(
+                "Auto-click confirmation card \"\(content.confirmLabel)\"",
+                "自动点击确认卡片「\(content.confirmLabel)」"
+            ),
             detail: hudDetail,
             action: { [weak self] in
                 guard let self else { return }
@@ -1288,7 +1412,7 @@ final class GeminiMonitor {
                 }
                 let cd = self.gate.cooldownRemaining
                 if cd > 0 {
-                    self.scheduleScan("冷却结束", delay: cd + 0.025)
+                    self.scheduleScan(tr("Cooldown elapsed", "冷却结束"), delay: cd + 0.025)
                     return
                 }
                 guard self.orderedWindows(of: observation.application).contains(targetWindow),
@@ -1296,7 +1420,10 @@ final class GeminiMonitor {
                       let latestTranscript = self.matcher.transcript(in: targetWindow),
                       case .pending(let verifiedCard, let verifiedContent, let verifiedPermission, _) = self.matcher.scan(latestTranscript),
                       verifiedCard == current, verifiedContent == content else {
-                    self.status("延迟到期复核：待确认卡片已变更或已被手动处理", reason: reason)
+                    self.status(tr(
+                        "Post-delay verification: pending card changed or was already handled manually",
+                        "延迟到期复核：待确认卡片已变更或已被手动处理"
+                    ), reason: reason)
                     return
                 }
                 let latestPrevRetired = self.gate.previous(in: conversation).map {
@@ -1313,7 +1440,7 @@ final class GeminiMonitor {
                     targetWindow: targetWindow,
                     sidebar: freshSidebar,
                     isScheduledWindow: isScheduledWindow,
-                    reason: "\(reason)·延迟到期"
+                    reason: tr("\(reason)·DelayElapsed", "\(reason)·延迟到期")
                 )
             }
         ) {

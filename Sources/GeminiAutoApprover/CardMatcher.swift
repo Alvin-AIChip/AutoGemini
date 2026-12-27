@@ -2,6 +2,7 @@ import ApplicationServices
 import Foundation
 import GeminiAccessibility
 
+/// Target Gemini Desktop authorization card accessibility identifiers and labels across Chinese and English locales.
 struct CardLabels {
     let messageColumn = "content"
     let waitingStates: Set<String> = [
@@ -139,7 +140,7 @@ struct CardIdentity: Equatable {
     let button: AXUIElement
 }
 
-// Kept only for the two scans, never stored in the observation history or log.
+// Kept only in memory across the two verification reads; never persisted to logs or sample files.
 struct CardContent: Equatable {
     let heading: String?
     let text: [String]
@@ -283,7 +284,10 @@ struct CardMatcher {
                   let groups = descendants(cells, role: kAXGroupRole) else { return .unavailable }
             guard !groups.isEmpty else { continue }
             guard cells.count == 1, groups.count == 1, let message = groups.first else {
-                return .manual("尾部消息结构有歧义")
+                return .manual(tr(
+                    "Trailing message structure is ambiguous",
+                    "尾部消息结构有歧义"
+                ))
             }
             return scan(row: row, message: message)
         }
@@ -606,24 +610,36 @@ struct CardMatcher {
                 case .unreadable:
                     return .unavailable
                 case .ambiguous:
-                    return .manual("无法核验唯一的确认和取消按钮", sample: CardSample(controls: .ambiguous))
+                    return .manual(
+                        tr("Unable to verify unique confirm and cancel buttons", "无法核验唯一的确认和取消按钮"),
+                        sample: CardSample(controls: .ambiguous)
+                    )
                 case .matched(let targetButton, _, let confirmID, let expectedLabel, let rejects, let controls, let detailPrompt):
                     guard candidate == nil else {
-                        return .manual("无法核验唯一的确认和取消按钮", sample: CardSample(controls: .ambiguous))
+                        return .manual(
+                            tr("Unable to verify unique confirm and cancel buttons", "无法核验唯一的确认和取消按钮"),
+                            sample: CardSample(controls: .ambiguous)
+                        )
                     }
                     candidate = (group, targetButton, index, confirmID, expectedLabel, rejects, controls, detailPrompt)
                 }
             }
         }
         guard let (card, button, wrapperIndex, confirmID, expectedLabel, rejects, controls, detailPrompt) = candidate else {
-            return .manual("等待输入，未找到唯一确认卡片", sample: CardSample(controls: .missing))
+            return .manual(
+                tr("Waiting for input, but no unique confirmation card found", "等待输入，未找到唯一确认卡片"),
+                sample: CardSample(controls: .missing)
+            )
         }
         let buttonLabel = Self.confirmLabel(from: AX.text(button, kAXDescriptionAttribute))
         guard buttonLabel == expectedLabel,
               let headings = AX.children(card, role: kAXHeadingRole),
               headings.count <= 1,
               let textNodes = AX.children(card, role: kAXStaticTextRole) else {
-            return .manual("已发现待确认卡片，标题或按钮无法核验", sample: CardSample(controls: .unreadable))
+            return .manual(
+                tr("Pending confirmation card found, but heading or buttons could not be verified", "已发现待确认卡片，标题或按钮无法核验"),
+                sample: CardSample(controls: .unreadable)
+            )
         }
         let heading = headings.first.flatMap { AX.text($0, kAXDescriptionAttribute) }
         let text = textNodes.compactMap { AX.text($0, kAXValueAttribute) }

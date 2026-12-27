@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-26 · 0.4.14 (Build 41) · English / Chinese UI Localization & Full English Codebase
+
+- **Unified Internationalization (`AppLocalization.swift` / `L10n`)**: Added runtime **English / 简体中文** localization across the entire menu bar UI, `# gemini-ax:run` script review panel, unified countdown HUD, result/echo toasts, alert dialogs, script feedback headers, CLI flags (`--lang en|zh|system`, `AUTOGEMINI_LANG`), and activity logs. Defaults to macOS system locale (`Follow System`) with zero-restart live switching in the menu bar (`Language / 语言`).
+- **English Codebase & Diagnostics**: Converted source comments across `Sources/`, `Tools/AXProbe`, and `Tests/` to English, declared `en` and `zh-Hans` bundle localizations in `Info.plist`, localized `AXProbe` and `install_and_start.command`, and preserved 100% bilingual Accessibility target matching for both English and Chinese Google Gemini Desktop clients.
+- **Expanded Verification**: Added `LocalizationTests` and bilingual `--check` assertions; all 90 XCTest methods across 13 suites and built-in EN/ZH self-checks pass.
+
 ## 2026-12-26 · 0.4.13（构建 40）· 全自动闭环、命令回发、同行坐标脚本提取与统一延迟 HUD
 
 - **自动审批与多窗口并发**：在原有中英文双/三按钮 MCP 授权卡片基础上，加入多窗口并发去重、全局剪贴板/输入框互斥锁与连续突发任务串行收尾。

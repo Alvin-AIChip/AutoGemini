@@ -53,7 +53,10 @@ final class LocalLog {
             } catch {
                 guard !self.reportedFailure else { return }
                 self.reportedFailure = true
-                let notice = "GeminiAutoApprove 本地日志暂不可写（\(error.localizedDescription)）\n"
+                let notice = tr(
+                    "AutoGemini local log is temporarily not writable (\(error.localizedDescription))\n",
+                    "GeminiAutoApprove 本地日志暂不可写（\(error.localizedDescription)）\n"
+                )
                 FileHandle.standardError.write(Data(notice.utf8))
             }
         }

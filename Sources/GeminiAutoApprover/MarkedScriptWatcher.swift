@@ -190,7 +190,7 @@ final class MarkedScriptWatcher {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    /// Support multiple open Gemini windows cleanly (prioritizing Focused -> Main -> all windows).
+    /// Supports multiple open Gemini windows cleanly (prioritizing Focused -> Main -> all windows).
     private func candidateWindows(of app: AXUIElement) -> [AXUIElement] {
         let (result, value) = readAttribute(app, kAXWindowsAttribute)
         guard result == .success, let windows = value as? [AXUIElement], !windows.isEmpty else { return [] }
@@ -266,7 +266,7 @@ final class MarkedScriptWatcher {
     private func logDiagnosticOnce(_ key: String, _ message: String) {
         guard lastDiagnosticKey != key else { return }
         lastDiagnosticKey = key
-        log("[本机脚本·诊断] \(message)")
+        log(tr("[LocalScript·Diag] \(message)", "[本机脚本·诊断] \(message)"))
     }
 
     private func scanCandidateWindows() {
@@ -347,6 +347,7 @@ final class MarkedScriptWatcher {
                             let primary = (raw.split(whereSeparator: { $0 == "，" || $0 == "," }).first.map(String.init) ?? raw)
                                 .trimmingCharacters(in: .whitespacesAndNewlines)
                                 .lowercased()
+                            // Match target Gemini Desktop reply-copy button label across locales.
                             if (primary == "复制回答" || primary == "copy response"), replyCopyButton == nil {
                                 replyCopyButton = current
                             }
@@ -362,8 +363,8 @@ final class MarkedScriptWatcher {
                 }
             }
 
-            // Reassemble syntax-highlighted code spans by visual line (same y-coordinate = same line!)
-            // so we extract pristine commands directly from AX with zero button clicks and zero Save sheets!
+            // Reassemble syntax-highlighted code spans by visual line (same y-coordinate = same line)
+            // so we extract pristine commands directly from AX with zero button clicks and zero Save sheets.
             if !rowFoundComplete, sawRunMarkerAnywhereInRow, !rowTextFragments.isEmpty {
                 let orderedText = reassembleByVisualLine(rowTextFragments)
                 let joinedExtracted = extractMarkedLocalScripts(fromMarkdown: orderedText)
@@ -379,7 +380,7 @@ final class MarkedScriptWatcher {
                 }
             }
 
-            // Safe fallback: only press reply-level copy-button ("复制回答"), NEVER code-widget buttons!
+            // Safe fallback: only press the reply-level copy-button ("Copy response"), never code-widget buttons.
             if !rowFoundComplete, sawRunMarkerAnywhereInRow {
                 let signatureSource = (windowTitle ?? "") + "|" + (sessionID ?? "") + "|" + rowTextFragments.prefix(12).map(\.text).joined(separator: "|")
                 let hash = localScriptHash(signatureSource)
@@ -396,7 +397,10 @@ final class MarkedScriptWatcher {
                 } else if !isStreaming {
                     logDiagnosticOnce(
                         "unparsed|\(windowTitle ?? "")|\(sessionID ?? "")|\(rowTextFragments.count)",
-                        "检测到 gemini-ax:run 但未解析出完整脚本(streaming=\(isStreaming), replyBtn=\(replyCopyButton != nil), frags=\(rowTextFragments.count))"
+                        tr(
+                            "Detected gemini-ax:run marker without a complete script block (streaming=\(isStreaming), replyBtn=\(replyCopyButton != nil), frags=\(rowTextFragments.count))",
+                            "检测到 gemini-ax:run 但未解析出完整脚本(streaming=\(isStreaming), replyBtn=\(replyCopyButton != nil), frags=\(rowTextFragments.count))"
+                        )
                     )
                 }
             }
@@ -433,7 +437,10 @@ final class MarkedScriptWatcher {
         guard !completed.isEmpty else { return }
         if dryRun {
             for item in completed where dryRunReportedIDs.insert(item.id).inserted {
-                log("[只读观察] 检测到 # gemini-ax:run 本机标记脚本（SHA-256 前8位：\(item.id.prefix(8))）")
+                log(tr(
+                    "[Dry-Run] Detected # gemini-ax:run marked local script (SHA-256 prefix: \(item.id.prefix(8)))",
+                    "[只读观察] 检测到 # gemini-ax:run 本机标记脚本（SHA-256 前8位：\(item.id.prefix(8))）"
+                ))
             }
             return
         }
@@ -508,7 +515,7 @@ final class MarkedScriptWatcher {
 
                 let extracted = extractMarkedLocalScripts(fromMarkdown: copiedText)
                 if extracted.isEmpty {
-                    // False positive mention of gemini-ax:run in prose without an executable block
+                    // False positive mention of gemini-ax:run in prose without an executable block.
                     self.inspectedReplyHashes.insert(hash)
                     return
                 }

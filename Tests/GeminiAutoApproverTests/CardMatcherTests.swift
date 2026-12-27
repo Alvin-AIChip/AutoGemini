@@ -434,15 +434,28 @@ final class CardMatcherTests: XCTestCase {
             .ambiguous
         )
 
-        // Unverified layouts (English 3-button, 2-button Allow/Cancel, Continue/Stop) must NOT accept disclosure buttons.
-        let enDisclosure = MockButton.zhDisclosure("Allow Gemini to use \"sample_tool\"?", tag: "enDisclosure")
+        // Cross-language disclosure + English 3-button must reject; valid English disclosure + English 3-button matches Allow once;
+        // 2-button Allow/Cancel and Continue/Stop cards must NOT accept disclosure buttons.
+        let enPrompt = "Allow Gemini to use \"sample_tool\"?"
+        let enDisclosure = MockButton.zhDisclosure(enPrompt, tag: "enDisclosure")
         let enThreeActions: [MockButton] = [
             .action("enDisallow", id: "tab_stop_Don't allow", description: "Don't allow"),
             .action("enAllowOnce", id: "tab_stop_Allow once", description: "Allow once"),
             .action("enAlways", id: "tab_stop_Always allow", description: "Always allow"),
         ]
         XCTAssertEqual(resolve([disclosure] + enThreeActions), .ambiguous)
-        XCTAssertEqual(resolve([enDisclosure] + enThreeActions), .ambiguous)
+        XCTAssertEqual(
+            resolve([enDisclosure] + enThreeActions),
+            .matched(
+                button: enThreeActions[1],
+                confirmIndex: 2,
+                confirmID: "tab_stop_Allow once",
+                expectedLabel: "Allow once",
+                rejects: false,
+                controls: .allowOnce,
+                detailPrompt: enPrompt
+            )
+        )
         XCTAssertEqual(
             resolve([
                 disclosure,

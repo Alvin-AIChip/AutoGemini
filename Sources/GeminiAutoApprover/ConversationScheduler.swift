@@ -274,23 +274,32 @@ struct ConversationScheduler {
                 )
                 return .pressConversation(
                     sessionID: target.sessionID,
-                    logMessage: "正在轮询切换至左侧栏\(target.kind.displayLabel)会话"
+                    logMessage: tr(
+                        "Polling sidebar \(target.kind.displayLabel) session",
+                        "正在轮询切换至左侧栏\(target.kind.displayLabel)会话"
+                    )
                 )
             }
 
         case .switchingTo(let targetID, let kind, let returnTo, let chainCount, let startedAt):
             if idleGate.isUserActivelyUsingGemini {
                 state = .idle
-                return .logOnly("检测到用户正在操作，已中止侧栏轮询切换")
+                return .logOnly(tr(
+                    "User interaction detected; aborted sidebar poll switch",
+                    "检测到用户正在操作，已中止侧栏轮询切换"
+                ))
             }
             if let selectedID, selectedID != targetID, selectedID != returnTo {
-                // During chained hops (C1 -> C2), selectedID may transiently still read as the previous hop for 1 frame before settling
+                // During chained hops (C1 -> C2), selectedID may transiently still read as the previous hop for 1 frame before settling.
                 let deadline = startedAt + switchTimeout
                 if chainCount > 1, current < deadline {
                     return .scheduleCheck(after: 0.25)
                 }
                 state = .idle
-                return .logOnly("检测到手动切换至其他会话，已中止本轮侧栏轮询")
+                return .logOnly(tr(
+                    "Manual switch to another session detected; aborted current sidebar poll round",
+                    "检测到手动切换至其他会话，已中止本轮侧栏轮询"
+                ))
             }
             if selectedID == targetID {
                 state = .awaitingCard(
@@ -312,7 +321,10 @@ struct ConversationScheduler {
                     chainCount: chainCount,
                     at: current,
                     idleGate: idleGate,
-                    returnLogMessage: "侧栏会话切换超时，正在切回原会话并进入冷却"
+                    returnLogMessage: tr(
+                        "Sidebar session switch timed out; returning to origin session and entering cooldown",
+                        "侧栏会话切换超时，正在切回原会话并进入冷却"
+                    )
                 )
             }
             return .scheduleCheck(after: remainingSeconds(from: current, to: deadline))
@@ -320,15 +332,24 @@ struct ConversationScheduler {
         case .awaitingCard(let targetID, let kind, let returnTo, let chainCount, let enteredAt):
             if isExternalTaskBusy {
                 state = .holdingForExternalTask(targetID: targetID, returnTo: returnTo, chainCount: chainCount)
-                return .logOnly("已在轮询会话中触发本机闭环任务（脚本或URL回发），锁定当前会话直至发送完成")
+                return .logOnly(tr(
+                    "Local closed-loop task (script or URL echo) triggered in polled session; holding session until reply completes",
+                    "已在轮询会话中触发本机闭环任务（脚本或URL回发），锁定当前会话直至发送完成"
+                ))
             }
             if idleGate.isUserActivelyUsingGemini {
                 state = .idle
-                return .logOnly("检测到用户正在操作，已中止后台巡检等待")
+                return .logOnly(tr(
+                    "User interaction detected; aborted background inspection wait",
+                    "检测到用户正在操作，已中止后台巡检等待"
+                ))
             }
             if selectedID != targetID {
                 state = .idle
-                return .logOnly("检测到手动切换至其他会话，已中止本轮侧栏轮询")
+                return .logOnly(tr(
+                    "Manual switch to another session detected; aborted current sidebar poll round",
+                    "检测到手动切换至其他会话，已中止本轮侧栏轮询"
+                ))
             }
             if isTargetActionPending {
                 return .scheduleCheck(after: 0.4)
@@ -339,8 +360,14 @@ struct ConversationScheduler {
                 let cooldownSeconds = recordEmptyCardBackoff(for: targetID, at: current)
                 lastCompletedAt[targetID] = current
                 let msg = kind == .blueDot
-                    ? "小蓝点新回复会话已巡检（无待执行脚本或确认按钮），正在切回原会话"
-                    : "小红旗会话等待超时（无自动审批卡片），正在切回原会话并进入 \(cooldownSeconds) 秒退避"
+                    ? tr(
+                        "Blue-dot session inspected (no pending script or confirmation button); returning to origin session",
+                        "小蓝点新回复会话已巡检（无待执行脚本或确认按钮），正在切回原会话"
+                    )
+                    : tr(
+                        "Red-flag session wait timed out (no auto-approvable card); returning to origin session with \(cooldownSeconds)s backoff",
+                        "小红旗会话等待超时（无自动审批卡片），正在切回原会话并进入 \(cooldownSeconds) 秒退避"
+                    )
                 return chainNextOrReturn(
                     finishedTargetID: targetID,
                     returnTo: returnTo,
@@ -355,11 +382,17 @@ struct ConversationScheduler {
         case .holdingForExternalTask(let targetID, let returnTo, let chainCount):
             if idleGate.isUserActivelyUsingGemini {
                 state = .idle
-                return .logOnly("检测到用户接管前台操作，保留在当前会话不自动切回")
+                return .logOnly(tr(
+                    "User took over foreground interaction; staying in current session without auto-return",
+                    "检测到用户接管前台操作，保留在当前会话不自动切回"
+                ))
             }
             if let selectedID, selectedID != targetID {
                 state = .idle
-                return .logOnly("本机闭环任务期间会话已变更，结束自动切回流程")
+                return .logOnly(tr(
+                    "Session changed during local closed-loop task; ending auto-return flow",
+                    "本机闭环任务期间会话已变更，结束自动切回流程"
+                ))
             }
             if isExternalTaskBusy {
                 return .scheduleCheck(after: 0.6)
@@ -373,17 +406,26 @@ struct ConversationScheduler {
                 chainCount: chainCount,
                 at: current,
                 idleGate: idleGate,
-                returnLogMessage: "轮询会话中的本机闭环任务已完成回送，正在切回原会话"
+                returnLogMessage: tr(
+                    "Local closed-loop task in polled session completed feedback; returning to origin session",
+                    "轮询会话中的本机闭环任务已完成回送，正在切回原会话"
+                )
             )
 
         case .awaitingRetirement(let targetID, let returnTo, let chainCount, let enteredAt):
             if idleGate.isUserActivelyUsingGemini {
                 state = .idle
-                return .logOnly("检测到用户正在操作，已中止后台退场等待")
+                return .logOnly(tr(
+                    "User interaction detected; aborted background card retirement wait",
+                    "检测到用户正在操作，已中止后台退场等待"
+                ))
             }
             if selectedID != targetID {
                 state = .idle
-                return .logOnly("检测到手动切换至其他会话，已中止本轮侧栏轮询")
+                return .logOnly(tr(
+                    "Manual switch to another session detected; aborted current sidebar poll round",
+                    "检测到手动切换至其他会话，已中止本轮侧栏轮询"
+                ))
             }
             let deadline = enteredAt + awaitRetirementTimeout
             if current >= deadline {
@@ -395,7 +437,10 @@ struct ConversationScheduler {
                     chainCount: chainCount,
                     at: current,
                     idleGate: idleGate,
-                    returnLogMessage: "后台卡片退场等待超时，正在切回原会话并进入冷却"
+                    returnLogMessage: tr(
+                        "Background card retirement wait timed out; returning to origin session and entering cooldown",
+                        "后台卡片退场等待超时，正在切回原会话并进入冷却"
+                    )
                 )
             }
             return .scheduleCheck(after: remainingSeconds(from: current, to: deadline))
@@ -403,19 +448,25 @@ struct ConversationScheduler {
         case .returningTo(let originID, let startedAt):
             if idleGate.isUserActivelyUsingGemini {
                 state = .idle
-                return .logOnly("检测到用户正在操作，已结束切回流程")
+                return .logOnly(tr(
+                    "User interaction detected; ended return-to-origin flow",
+                    "检测到用户正在操作，已结束切回流程"
+                ))
             }
             if selectedID == originID {
                 return enterCooldown(
                     at: current,
-                    logMessage: "已切回原会话"
+                    logMessage: tr("Returned to origin session", "已切回原会话")
                 )
             }
             let deadline = startedAt + returnTimeout
             if current >= deadline {
                 return enterCooldown(
                     at: current,
-                    logMessage: "切回原会话超时，已进入冷却"
+                    logMessage: tr(
+                        "Return to origin session timed out; entered cooldown",
+                        "切回原会话超时，已进入冷却"
+                    )
                 )
             }
             return .scheduleCheck(after: remainingSeconds(from: current, to: deadline))
@@ -446,7 +497,7 @@ struct ConversationScheduler {
             }
 
             // If this session had cleared earlier (was not present on previous scan, and wasn't just hidden because it's selected)
-            // OR its badge signature genuinely changed (e.g. from Blue Dot to Red Flag), shorten any long cooldown to a 1.8s anti-flicker debounce!
+            // OR its badge signature genuinely changed (e.g. from Blue Dot to Red Flag), shorten any long cooldown to a 1.8s anti-flicker debounce.
             if (!wasPresent && id != selectedID) || sigChanged {
                 emptyCardStreak.removeValue(forKey: id)
                 if let existingCooldown = targetCooldowns[id] {
@@ -466,7 +517,7 @@ struct ConversationScheduler {
             }
         }
 
-        // Remove signature cache for sessions that cleared (excluding the currently selected session whose background list excludes it)
+        // Remove signature cache for sessions that cleared (excluding the currently selected session whose background list excludes it).
         for staleID in previouslyPresentCandidates.subtracting(currentIDs) where staleID != selectedID {
             lastObservedBadgeSignature.removeValue(forKey: staleID)
         }
@@ -478,7 +529,7 @@ struct ConversationScheduler {
     }
 
     /// Chains directly to the next ready burst candidate (Origin -> C1 -> C2 -> C3 -> Origin) up to maxBurstChainHops,
-    /// eliminating redundant back-and-forth flickering to Origin during multi-conversation bursts!
+    /// eliminating redundant back-and-forth flickering to Origin during multi-conversation bursts.
     private mutating func chainNextOrReturn(
         finishedTargetID: String,
         returnTo: String,
@@ -507,7 +558,10 @@ struct ConversationScheduler {
             )
             return .pressConversation(
                 sessionID: nextBurst.sessionID,
-                logMessage: "突发连续轮询（第 \(chainCount + 1)/\(maxBurstChainHops) 跳）：直接切往下一个\(nextBurst.kind.displayLabel)会话"
+                logMessage: tr(
+                    "Burst chained poll (hop \(chainCount + 1)/\(maxBurstChainHops)): switching directly to next \(nextBurst.kind.displayLabel) session",
+                    "突发连续轮询（第 \(chainCount + 1)/\(maxBurstChainHops) 跳）：直接切往下一个\(nextBurst.kind.displayLabel)会话"
+                )
             )
         }
         return beginReturn(originID: returnTo, at: current, logMessage: returnLogMessage)
@@ -570,13 +624,22 @@ struct ConversationScheduler {
         case .succeeded:
             emptyCardStreak.removeValue(forKey: targetID)
             targetCooldowns[targetID] = current + targetCooldown
-            logMessage = customSuccessLog ?? "后台会话处理完成，正在切回原会话"
+            logMessage = customSuccessLog ?? tr(
+                "Background session processed; returning to origin session",
+                "后台会话处理完成，正在切回原会话"
+            )
         case .failed:
             targetCooldowns[targetID] = current + targetCooldown
-            logMessage = "后台审批未通过或失败，正在切回原会话并进入冷却"
+            logMessage = tr(
+                "Background approval failed or skipped; returning to origin session and entering cooldown",
+                "后台审批未通过或失败，正在切回原会话并进入冷却"
+            )
         case .needsManualAttention:
             let cooldownSeconds = recordEmptyCardBackoff(for: targetID, at: current)
-            logMessage = "后台会话需人工确认，正在切回原会话并进入 \(cooldownSeconds) 秒冷却"
+            logMessage = tr(
+                "Background session requires manual confirmation; returning to origin session with \(cooldownSeconds)s cooldown",
+                "后台会话需人工确认，正在切回原会话并进入 \(cooldownSeconds) 秒冷却"
+            )
         }
         return chainNextOrReturn(
             finishedTargetID: targetID,
