@@ -199,7 +199,7 @@ final class GeminiMonitor {
     private(set) var duration: MonitoringDuration
     private(set) var issue: MonitorIssue?
     var onStateChange: (() -> Void)?
-    var onEnteredScheduledTarget: (() -> Void)?
+    var onEnteredScheduledTarget: ((String?) -> Void)?
     var allowRedFlagPolling: Bool = true
     var allowBlueDotPolling: Bool = true
     var isExternalTaskBusy: () -> Bool = { false }
@@ -676,8 +676,40 @@ final class GeminiMonitor {
         }
     }
 
+    enum SidebarPressRetryOutcome: Equatable {
+        case succeeded(retried: Bool, firstResult: AXError, retryResult: AXError?, freshFound: Bool)
+        case failed(firstResult: AXError, retryResult: AXError?, freshFound: Bool)
+    }
+
     static func isAcceptedSidebarPressResult(_ result: AXError) -> Bool {
         result == .success || result == .attributeUnsupported
+    }
+
+    static func isRetryableSidebarPressError(_ result: AXError) -> Bool {
+        result == .failure || result == .invalidUIElement
+    }
+
+    static func performSidebarPressWithSingleRetry<Button>(
+        initialButton: Button,
+        press: (Button) -> AXError,
+        refetchFreshButton: () -> Button?,
+        canPress: (Button) -> Bool
+    ) -> SidebarPressRetryOutcome {
+        let firstResult = press(initialButton)
+        if isAcceptedSidebarPressResult(firstResult) {
+            return .succeeded(retried: false, firstResult: firstResult, retryResult: nil, freshFound: false)
+        }
+        guard isRetryableSidebarPressError(firstResult) else {
+            return .failed(firstResult: firstResult, retryResult: nil, freshFound: false)
+        }
+        guard let freshButton = refetchFreshButton(), canPress(freshButton) else {
+            return .failed(firstResult: firstResult, retryResult: nil, freshFound: false)
+        }
+        let retryResult = press(freshButton)
+        if isAcceptedSidebarPressResult(retryResult) {
+            return .succeeded(retried: true, firstResult: firstResult, retryResult: retryResult, freshFound: true)
+        }
+        return .failed(firstResult: firstResult, retryResult: retryResult, freshFound: true)
     }
 
     static func shouldRunPeriodicPoll(
@@ -974,8 +1006,8 @@ final class GeminiMonitor {
             idleGate: idleGate
         )
         syncPinnedWindowAfterTick(activeWindow: primaryWin)
-        if previousState != scheduler.state, case .awaitingCard = scheduler.state {
-            onEnteredScheduledTarget?()
+        if previousState != scheduler.state, case .awaitingCard(let targetID, _, _, _, _) = scheduler.state {
+            onEnteredScheduledTarget?(targetID)
         }
         if executeSchedulerAction(schedulerAction, sidebar: sidebar, reason: reason) {
             return
@@ -1055,6 +1087,22 @@ final class GeminiMonitor {
         RunLoop.main.add(timer, forMode: .common)
     }
 
+    private func axBoolAttribute(_ element: AXUIElement, _ key: String) -> Bool {
+        let (status, value) = readAttribute(element, key)
+        guard status == .success, let value, CFGetTypeID(value) == CFBooleanGetTypeID() else {
+            return false
+        }
+        return CFEqual(value, kCFBooleanTrue)
+    }
+
+    private func isRowSelectedSettable(_ row: AXUIElement?) -> Bool? {
+        guard let row else { return nil }
+        var settable = DarwinBoolean(false)
+        let status = AXUIElementIsAttributeSettable(row, kAXSelectedAttribute as CFString, &settable)
+        guard status == .success else { return nil }
+        return settable.boolValue
+    }
+
     @discardableResult
     private func performImmediateSidebarPress(
         sessionID: String,
@@ -1062,7 +1110,8 @@ final class GeminiMonitor {
         sidebar: SidebarSnapshot?,
         reason: String
     ) -> Bool {
-        guard let button = sidebar?.button(for: sessionID), AX.canPress(button) else {
+        guard let initialConversation = sidebar?.conversation(for: sessionID),
+              AX.canPress(initialConversation.button) else {
             log(tr(
                 "[\(reason)] Target sidebar session button unavailable; aborted current poll round",
                 "[\(reason)] 侧栏目标会话按钮暂不可用，已中止本轮轮询"
@@ -1074,11 +1123,38 @@ final class GeminiMonitor {
             return false
         }
         log("[\(reason)] \(message)")
-        let pressResult = AX.press(button)
-        if !Self.isAcceptedSidebarPressResult(pressResult) {
+        let targetWindow = pinnedScheduleWindow ?? observation.flatMap { orderedWindows(of: $0.application).first }
+        var latestConversation: SidebarConversation? = initialConversation
+        let outcome = Self.performSidebarPressWithSingleRetry(
+            initialButton: initialConversation.button,
+            press: { AX.press($0) },
+            refetchFreshButton: { [weak self] in
+                guard let self, let targetWindow else { return nil }
+                let freshSidebar = self.sidebarMatcher.snapshot(in: targetWindow)
+                let freshConv = freshSidebar?.conversation(for: sessionID)
+                latestConversation = freshConv
+                return freshConv?.button
+            },
+            canPress: { AX.canPress($0) }
+        )
+        switch outcome {
+        case .succeeded(let retried, let firstResult, let retryResult, _):
+            if retried {
+                log(tr(
+                    "[\(reason)] Sidebar switch initial click failed (\(firstResult.rawValue)); single fresh-snapshot retry succeeded (\(retryResult?.rawValue ?? 0))",
+                    "[\(reason)] 侧栏切换首次失败（\(firstResult.rawValue)），同窗口刷新快照重试成功（\(retryResult?.rawValue ?? 0)）"
+                ))
+            }
+            scheduleSchedulerCheck(after: 0.4)
+            return true
+        case .failed(let firstResult, let retryResult, let freshFound):
+            let appActive = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == geminiBundleID
+            let windowMinimized = targetWindow.map { axBoolAttribute($0, kAXMinimizedAttribute) } ?? false
+            let retryText = retryResult.map { String($0.rawValue) } ?? "none"
+            let settableText = isRowSelectedSettable(latestConversation?.row).map { $0 ? "true" : "false" } ?? "unknown"
             log(tr(
-                "[\(reason)] Sidebar switch click failed (\(pressResult.rawValue)); aborted current poll round",
-                "[\(reason)] 侧栏切换点击失败（\(pressResult.rawValue)），已中止本轮轮询"
+                "[\(reason)] Sidebar switch click failed (\(firstResult.rawValue)); aborted current poll round (appActive=\(appActive), windowMinimized=\(windowMinimized), freshFound=\(freshFound), retryResult=\(retryText), rowSelectedSettable=\(settableText))",
+                "[\(reason)] 侧栏切换点击失败（\(firstResult.rawValue)），已中止本轮轮询（appActive=\(appActive), windowMinimized=\(windowMinimized), freshFound=\(freshFound), retryResult=\(retryText), rowSelectedSettable=\(settableText)）"
             ))
             if let retryAfter = scheduler.handlePressFailure() {
                 syncPinnedWindowAfterTick()
@@ -1086,8 +1162,6 @@ final class GeminiMonitor {
             }
             return false
         }
-        scheduleSchedulerCheck(after: 0.4)
-        return true
     }
 
     @discardableResult

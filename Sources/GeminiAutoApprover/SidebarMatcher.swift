@@ -74,6 +74,7 @@ struct SidebarConversation {
     let badgeSignature: String
     let canPress: Bool
     let button: AXUIElement
+    let row: AXUIElement?
 
     var attentionKind: SidebarAttentionKind? {
         if needsAttention { return .redFlag }
@@ -90,8 +91,12 @@ struct SidebarSnapshot {
     let conversations: [SidebarConversation]
     let scannedCount: Int
 
+    func conversation(for sessionID: String) -> SidebarConversation? {
+        conversations.first(where: { $0.sessionID == sessionID })
+    }
+
     func button(for sessionID: String) -> AXUIElement? {
-        conversations.first(where: { $0.sessionID == sessionID })?.button
+        conversation(for: sessionID)?.button
     }
 }
 
@@ -319,7 +324,8 @@ struct SidebarMatcher {
                         hasBlueDot: item.hasBlueDot,
                         badgeSignature: item.badgeSignature,
                         canPress: item.canPress,
-                        button: button
+                        button: button,
+                        row: child
                     )
                     conversations.append(conversation)
                     if selected == nil, conversation.isSelected {
