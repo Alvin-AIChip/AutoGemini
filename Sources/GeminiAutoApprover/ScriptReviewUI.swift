@@ -29,6 +29,7 @@ final class ScriptExecutionController {
 
     var onStateChange: (() -> Void)?
     var onScriptSucceededWithoutFeedback: (() -> Void)?
+    var onFeedbackSent: ((String?, String?) -> Void)?
 
     var isEnabled: Bool { rules.enabled }
     var sendFeedbackByDefault: Bool { rules.sendFeedbackByDefault }
@@ -464,6 +465,7 @@ final class ScriptExecutionController {
                 )
                 switch sendOutcome {
                 case .sent:
+                    self.onFeedbackSent?(task.originSessionID, task.windowTitle)
                     feedbackNote = tr(" · Output sent to Gemini", " · 输出已回送 Gemini")
                     log(tr(
                         "Local script output sent back to originating Gemini session",

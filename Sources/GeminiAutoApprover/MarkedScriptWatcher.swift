@@ -8,6 +8,287 @@ struct DetectedLocalScriptBatch {
     let windowTitle: String?
 }
 
+/// Finite retry backoff for script extraction only.
+/// Persistent execution deduplication remains owned by `ScriptExecutionController`.
+struct ExtractionRetries {
+    static let defaultDelays: [TimeInterval] = [2, 8, 30, 60]
+    static let parseFailureCap = 2
+
+    private struct Entry {
+        let sessionKey: String
+        var count: Int
+        var next: TimeInterval
+    }
+
+    private var failures: [String: Entry] = [:]
+    private let delays: [TimeInterval]
+
+    init(delays: [TimeInterval] = defaultDelays) {
+        self.delays = delays.isEmpty ? Self.defaultDelays : delays
+    }
+
+    func ready(_ key: String, at now: TimeInterval) -> Bool {
+        guard let item = failures[key] else { return true }
+        return now >= item.next
+    }
+
+    func isPaused(_ key: String) -> Bool {
+        failures[key]?.next == .infinity
+    }
+
+    mutating func failed(
+        _ key: String,
+        sessionKey: String = "",
+        at now: TimeInterval,
+        terminalCap: Int? = nil
+    ) -> (attempt: Int, paused: Bool) {
+        let count = (failures[key]?.count ?? 0) + 1
+        let cap = max(1, min(terminalCap ?? delays.count, delays.count))
+        let paused = count > cap
+        let next: TimeInterval = paused ? .infinity : now + delays[count - 1]
+        failures[key] = Entry(sessionKey: sessionKey, count: count, next: next)
+        return (count, paused)
+    }
+
+    mutating func reset(_ key: String) {
+        failures.removeValue(forKey: key)
+    }
+
+    mutating func reset(sessionKey: String) {
+        guard !sessionKey.isEmpty else { return }
+        failures = failures.filter { $0.value.sessionKey != sessionKey }
+    }
+
+    mutating func resetAll() {
+        failures.removeAll()
+    }
+}
+
+struct RowFingerprint: Equatable {
+    let hash: String
+    let isLowEntropy: Bool
+
+    private static let genericTokens: Set<String> = [
+        "复制回答",
+        "copy response",
+        "复制代码",
+        "copy code",
+        "bash",
+        "sh",
+        "zsh",
+        "shell",
+        "# gemini-ax:run",
+        "gemini-ax:run",
+        "# gemini-ax:end",
+        "gemini-ax:end",
+    ]
+
+    static func normalizedSessionKey(sessionID: String?, windowTitle: String?) -> String {
+        if let sid = sessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            return sid
+        }
+        return (windowTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func build(
+        windowTitle: String?,
+        sessionID: String?,
+        rowIdentifier: String? = nil,
+        rowIndex: Int? = nil,
+        textFragments: [String],
+        auxiliaryTexts: [String] = []
+    ) -> RowFingerprint {
+        let trimmedRowID = rowIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var contentParts: [String] = []
+        var seenParts = Set<String>()
+        var totalChars = 0
+        let maxContentChars = 2048
+        for raw in textFragments + auxiliaryTexts {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seenParts.insert(trimmed).inserted else { continue }
+            let remaining = maxContentChars - totalChars
+            guard remaining > 0 else { break }
+            let piece = trimmed.count > remaining ? String(trimmed.prefix(remaining)) : trimmed
+            contentParts.append(piece)
+            totalChars += piece.count
+        }
+
+        let meaningfulBytes = contentParts.reduce(0) { acc, piece in
+            let lowered = piece.lowercased()
+            if genericTokens.contains(lowered) { return acc }
+            return acc + piece.utf8.count
+        }
+
+        // Only real deduplicated content entropy exempts low-entropy invalidation.
+        // Keep rowIdentifier/rowIndex in sourceParts for hashing, never for bypassing invalidation.
+        let isLowEntropy = meaningfulBytes < 48
+        var sourceParts = [
+            windowTitle ?? "",
+            sessionID ?? "",
+            trimmedRowID ?? "",
+            rowIndex.map(String.init) ?? "",
+        ]
+        sourceParts.append(contentsOf: contentParts)
+        let hash = localScriptHash(sourceParts.joined(separator: "|"))
+        return RowFingerprint(hash: hash, isLowEntropy: isLowEntropy)
+    }
+}
+
+struct ReplyScriptCache {
+    static let defaultMaxEntries = 256
+
+    private struct Entry {
+        let scripts: [MarkedLocalScript]
+        let sessionKey: String
+        let isLowEntropy: Bool
+        var lastAccessSeq: UInt64
+    }
+
+    private var entries: [String: Entry] = [:]
+    private var accessSeq: UInt64 = 0
+    let maxEntries: Int
+
+    init(maxEntries: Int = defaultMaxEntries) {
+        self.maxEntries = max(1, maxEntries)
+    }
+
+    var count: Int { entries.count }
+
+    static func shouldUseCachedScripts(isStreaming: Bool, hasReplyCopyButton: Bool) -> Bool {
+        !(isStreaming && !hasReplyCopyButton)
+    }
+
+    mutating func lookup(_ hash: String) -> [MarkedLocalScript]? {
+        guard var entry = entries[hash] else { return nil }
+        accessSeq &+= 1
+        entry.lastAccessSeq = accessSeq
+        entries[hash] = entry
+        return entry.scripts
+    }
+
+    mutating func store(
+        _ scripts: [MarkedLocalScript],
+        forHash hash: String,
+        sessionKey: String,
+        isLowEntropy: Bool
+    ) {
+        accessSeq &+= 1
+        entries[hash] = Entry(
+            scripts: scripts,
+            sessionKey: sessionKey,
+            isLowEntropy: isLowEntropy,
+            lastAccessSeq: accessSeq
+        )
+        if entries.count > maxEntries {
+            let overflow = entries.count - maxEntries
+            let victims = entries
+                .sorted { $0.value.lastAccessSeq < $1.value.lastAccessSeq }
+                .prefix(overflow)
+                .map(\.key)
+            for key in victims {
+                entries.removeValue(forKey: key)
+            }
+        }
+    }
+
+    mutating func invalidateLowEntropy(forSessionKey sessionKey: String) {
+        guard !sessionKey.isEmpty else { return }
+        entries = entries.filter { _, entry in
+            !(entry.sessionKey == sessionKey && entry.isLowEntropy)
+        }
+    }
+
+    mutating func removeAll() {
+        entries.removeAll()
+    }
+}
+
+enum FallbackRowDecision: Equatable {
+    case useCached([MarkedLocalScript])
+    case streamingIncomplete
+    case scheduleCopy
+    case skipDiagnostic
+}
+
+struct SessionScriptCacheState {
+    var replyCache = ReplyScriptCache()
+    var retries = ExtractionRetries()
+    private var lastStreamingBySession: [String: Bool] = [:]
+
+    mutating func observeStreaming(sessionKey: String, isStreaming: Bool) {
+        guard !sessionKey.isEmpty else { return }
+        if let wasStreaming = lastStreamingBySession[sessionKey], wasStreaming != isStreaming {
+            invalidateForNewTurn(sessionKey: sessionKey)
+        }
+        lastStreamingBySession[sessionKey] = isStreaming
+    }
+
+    mutating func invalidateForNewTurn(sessionKey: String) {
+        guard !sessionKey.isEmpty else { return }
+        replyCache.invalidateLowEntropy(forSessionKey: sessionKey)
+        retries.reset(sessionKey: sessionKey)
+    }
+
+    mutating func resetAll() {
+        retries.resetAll()
+        replyCache.removeAll()
+        lastStreamingBySession.removeAll()
+    }
+
+    mutating func evaluateFallbackRow(
+        fingerprint: RowFingerprint,
+        isStreaming: Bool,
+        hasReplyCopyButton: Bool,
+        dryRun: Bool,
+        hasPendingCopyCandidate: Bool,
+        now: TimeInterval
+    ) -> FallbackRowDecision {
+        let canUseCache = ReplyScriptCache.shouldUseCachedScripts(
+            isStreaming: isStreaming,
+            hasReplyCopyButton: hasReplyCopyButton
+        )
+        if canUseCache, let cached = replyCache.lookup(fingerprint.hash) {
+            return .useCached(cached)
+        }
+        if isStreaming {
+            return .streamingIncomplete
+        }
+        if !dryRun, retries.ready(fingerprint.hash, at: now), !hasPendingCopyCandidate, hasReplyCopyButton {
+            return .scheduleCopy
+        }
+        return .skipDiagnostic
+    }
+
+    mutating func recordExtractionSuccess(
+        _ scripts: [MarkedLocalScript],
+        fingerprint: RowFingerprint,
+        sessionKey: String
+    ) {
+        retries.reset(fingerprint.hash)
+        replyCache.store(
+            scripts,
+            forHash: fingerprint.hash,
+            sessionKey: sessionKey,
+            isLowEntropy: fingerprint.isLowEntropy
+        )
+    }
+
+    mutating func recordExtractionFailure(
+        hash: String,
+        sessionKey: String,
+        isParseFailure: Bool,
+        now: TimeInterval
+    ) -> (attempt: Int, paused: Bool) {
+        retries.failed(
+            hash,
+            sessionKey: sessionKey,
+            at: now,
+            terminalCap: isParseFailure ? ExtractionRetries.parseFailureCap : nil
+        )
+    }
+}
+
 final class MarkedScriptWatcher {
     let dryRun: Bool
     private let matcher = CardMatcher()
@@ -23,9 +304,10 @@ final class MarkedScriptWatcher {
     private var debounceTimer: Timer?
     private var incompleteRetryTimer: Timer?
     private var isCopyingClipboard = false
-    private var cachedReplyScripts: [String: [MarkedLocalScript]] = [:]
-    private var incompleteReplyAttempts: [String: Int] = [:]
-    private var inspectedReplyHashes: Set<String> = []
+    private var cacheState = SessionScriptCacheState()
+    private var foundTranscript = false
+    private var misses = 0
+    private var lastRecovery = -TimeInterval.infinity
     private var dryRunReportedIDs: Set<String> = []
     private var lastDiagnosticKey: String?
 
@@ -76,6 +358,61 @@ final class MarkedScriptWatcher {
     func triggerImmediateScan() {
         guard isRunning else { return }
         scheduleDebouncedScan(delay: 0.15)
+    }
+
+    func rescan() {
+        guard isRunning, !isCopyingClipboard else {
+            log(tr(
+                "Script watcher is not running or currently extracting; please retry shortly",
+                "脚本监听未启动或正在提取，请稍后重试"
+            ))
+            return
+        }
+        cacheState.resetAll()
+        reconnect()
+        log(tr(
+            "Manually reconnected script watcher and cleared extraction cache (keeping execution dedup history)",
+            "已手动重连脚本监听并重置提取缓存（保留已执行去重记录）"
+        ))
+    }
+
+    func notifyFeedbackSent(sessionID: String?, windowTitle: String?) {
+        let sessionKey = RowFingerprint.normalizedSessionKey(sessionID: sessionID, windowTitle: windowTitle)
+        cacheState.invalidateForNewTurn(sessionKey: sessionKey)
+    }
+
+    func notifyEnteredScheduledTarget(sessionID: String?, windowTitle: String? = nil) {
+        let sessionKey = RowFingerprint.normalizedSessionKey(sessionID: sessionID, windowTitle: windowTitle)
+        cacheState.invalidateForNewTurn(sessionKey: sessionKey)
+        triggerImmediateScan()
+    }
+
+    private func reconnect() {
+        misses = 0
+        lastRecovery = ProcessInfo.processInfo.systemUptime
+        detachObserver()
+        attachIfPossible()
+        triggerImmediateScan()
+    }
+
+    private func retryExtraction(_ key: String, sessionKey: String, isParseFailure: Bool) {
+        let outcome = cacheState.recordExtractionFailure(
+            hash: key,
+            sessionKey: sessionKey,
+            isParseFailure: isParseFailure,
+            now: ProcessInfo.processInfo.systemUptime
+        )
+        if outcome.paused {
+            log(tr(
+                "Script extraction incomplete (attempt \(outcome.attempt)); paused for this turn (use Reconnect & Rescan to retry)",
+                "脚本提取未完成（第 \(outcome.attempt) 次），已暂停本轮提取，可手动重新扫描"
+            ))
+        } else {
+            log(tr(
+                "Script extraction incomplete (attempt \(outcome.attempt)); will retry after backoff",
+                "脚本提取未完成（第 \(outcome.attempt) 次），退避后重试"
+            ))
+        }
     }
 
     private func subscribeWorkspace() {
@@ -216,6 +553,12 @@ final class MarkedScriptWatcher {
         return nil
     }
 
+    private func axInt(_ element: AXUIElement, _ attribute: String) -> Int? {
+        let (status, value) = readAttribute(element, attribute)
+        guard status == .success, let number = value as? NSNumber else { return nil }
+        return number.intValue
+    }
+
     private func nonEmptyTailRows(in list: AXUIElement, maxCount: Int = 3) -> [AXUIElement] {
         guard let rows = AX.children(list) else { return [] }
         var out: [AXUIElement] = []
@@ -277,6 +620,18 @@ final class MarkedScriptWatcher {
         let windows = candidateWindows(of: app)
         guard !windows.isEmpty else { return }
 
+        foundTranscript = false
+        defer {
+            misses = foundTranscript ? 0 : misses + 1
+            if misses >= 5, ProcessInfo.processInfo.systemUptime - lastRecovery >= 30 {
+                log(tr(
+                    "Transcript list unavailable across consecutive scans; reconnecting script watcher",
+                    "连续未读到对话列表，正在重连脚本监听"
+                ))
+                reconnect()
+            }
+        }
+
         for window in windows {
             // Only break if an exclusive clipboard copy operation was started; never starve other windows
             // just because an earlier window still contains an already-handled script in its tail.
@@ -297,21 +652,27 @@ final class MarkedScriptWatcher {
         let tailRows = nonEmptyTailRows(in: transcript.list, maxCount: 3)
         guard !tailRows.isEmpty else { return false }
 
+        foundTranscript = true
         let sessionID = sidebarMatcher.snapshot(in: window)?.selected?.sessionID
         let windowTitle = AX.text(window, kAXTitleAttribute)
         let isStreaming = GeminiReplySender.hasActiveStopButton(in: window)
+        let sessionKey = RowFingerprint.normalizedSessionKey(sessionID: sessionID, windowTitle: windowTitle)
+        cacheState.observeStreaming(sessionKey: sessionKey, isStreaming: isStreaming)
 
         var completeScripts: [MarkedLocalScript] = []
         var seenIDs = Set<String>()
         var sawIncomplete = false
-        var pendingCopyCandidate: (hash: String, button: AXUIElement)?
+        var pendingCopyCandidate: (hash: String, sessionKey: String, isLowEntropy: Bool, button: AXUIElement)?
 
         for row in tailRows {
+            let rowIdentifier = AX.text(row, kAXIdentifierAttribute)
+            let rowIndex = axInt(row, kAXIndexAttribute)
             var stack: [AXUIElement] = [row]
             var visited = 0
             var rowFoundComplete = false
             var replyCopyButton: AXUIElement?
             var rowTextFragments: [(text: String, y: CGFloat?)] = []
+            var rowAuxiliaryTexts: [String] = []
             var sawRunMarkerAnywhereInRow = false
 
             while let current = stack.popLast(), visited < 2500 {
@@ -353,8 +714,16 @@ final class MarkedScriptWatcher {
                             }
                             if raw.contains("gemini-ax:run") {
                                 sawRunMarkerAnywhereInRow = true
+                                if rowAuxiliaryTexts.count < 24 {
+                                    rowAuxiliaryTexts.append(raw)
+                                }
                             }
                         }
+                    }
+                } else if let aux = nodeText(current), aux.contains("gemini-ax:run") {
+                    sawRunMarkerAnywhereInRow = true
+                    if rowAuxiliaryTexts.count < 24 {
+                        rowAuxiliaryTexts.append(aux)
                     }
                 }
 
@@ -382,24 +751,40 @@ final class MarkedScriptWatcher {
 
             // Safe fallback: only press the reply-level copy-button ("Copy response"), never code-widget buttons.
             if !rowFoundComplete, sawRunMarkerAnywhereInRow {
-                let signatureSource = (windowTitle ?? "") + "|" + (sessionID ?? "") + "|" + rowTextFragments.prefix(12).map(\.text).joined(separator: "|")
-                let hash = localScriptHash(signatureSource)
-                if let cached = cachedReplyScripts[hash] {
+                let fingerprint = RowFingerprint.build(
+                    windowTitle: windowTitle,
+                    sessionID: sessionID,
+                    rowIdentifier: rowIdentifier,
+                    rowIndex: rowIndex,
+                    textFragments: rowTextFragments.map(\.text),
+                    auxiliaryTexts: rowAuxiliaryTexts
+                )
+                let decision = cacheState.evaluateFallbackRow(
+                    fingerprint: fingerprint,
+                    isStreaming: isStreaming,
+                    hasReplyCopyButton: replyCopyButton != nil,
+                    dryRun: dryRun,
+                    hasPendingCopyCandidate: pendingCopyCandidate != nil,
+                    now: ProcessInfo.processInfo.systemUptime
+                )
+                switch decision {
+                case .useCached(let cached):
                     for item in cached where item.isComplete && seenIDs.insert(item.id).inserted {
                         rowFoundComplete = true
                         completeScripts.append(item)
                     }
-                } else if !isStreaming, !dryRun, !inspectedReplyHashes.contains(hash), pendingCopyCandidate == nil,
-                          let targetButton = replyCopyButton {
-                    pendingCopyCandidate = (hash, targetButton)
-                } else if isStreaming {
+                case .streamingIncomplete:
                     sawIncomplete = true
-                } else if !isStreaming {
+                case .scheduleCopy:
+                    if let targetButton = replyCopyButton {
+                        pendingCopyCandidate = (fingerprint.hash, sessionKey, fingerprint.isLowEntropy, targetButton)
+                    }
+                case .skipDiagnostic:
                     logDiagnosticOnce(
-                        "unparsed|\(windowTitle ?? "")|\(sessionID ?? "")|\(rowTextFragments.count)",
+                        "unparsed|\(windowTitle ?? "")|\(sessionID ?? "")|\(rowTextFragments.count)|\(fingerprint.isLowEntropy)",
                         tr(
-                            "Detected gemini-ax:run marker without a complete script block (streaming=\(isStreaming), replyBtn=\(replyCopyButton != nil), frags=\(rowTextFragments.count))",
-                            "检测到 gemini-ax:run 但未解析出完整脚本(streaming=\(isStreaming), replyBtn=\(replyCopyButton != nil), frags=\(rowTextFragments.count))"
+                            "Detected gemini-ax:run marker without a complete script block (streaming=\(isStreaming), replyBtn=\(replyCopyButton != nil), frags=\(rowTextFragments.count), lowEntropy=\(fingerprint.isLowEntropy), rowID=\(rowIdentifier ?? "nil"), rowIdx=\(rowIndex.map(String.init) ?? "nil"))",
+                            "检测到 gemini-ax:run 但未解析出完整脚本(streaming=\(isStreaming), replyBtn=\(replyCopyButton != nil), frags=\(rowTextFragments.count), lowEntropy=\(fingerprint.isLowEntropy), rowID=\(rowIdentifier ?? "nil"), rowIdx=\(rowIndex.map(String.init) ?? "nil"))"
                         )
                     )
                 }
@@ -422,6 +807,8 @@ final class MarkedScriptWatcher {
             }
             extractViaCopyButton(
                 hash: candidate.hash,
+                sessionKey: candidate.sessionKey,
+                isLowEntropy: candidate.isLowEntropy,
                 button: candidate.button,
                 sessionID: sessionID,
                 windowTitle: windowTitle
@@ -455,6 +842,8 @@ final class MarkedScriptWatcher {
 
     private func extractViaCopyButton(
         hash: String,
+        sessionKey: String,
+        isLowEntropy: Bool,
         button: AXUIElement,
         sessionID: String?,
         windowTitle: String?
@@ -502,42 +891,23 @@ final class MarkedScriptWatcher {
                 self.isCopyingClipboard = false
                 self.onBusyStateChanged?()
 
-                guard let copiedText else {
-                    let attempts = (self.incompleteReplyAttempts[hash] ?? 0) + 1
-                    self.incompleteReplyAttempts[hash] = attempts
-                    if attempts >= 4 {
-                        self.inspectedReplyHashes.insert(hash)
-                    } else {
-                        self.scheduleIncompleteRetry()
-                    }
+                guard self.isRunning, let copiedText else {
+                    self.retryExtraction(hash, sessionKey: sessionKey, isParseFailure: false)
                     return
                 }
 
                 let extracted = extractMarkedLocalScripts(fromMarkdown: copiedText)
-                if extracted.isEmpty {
-                    // False positive mention of gemini-ax:run in prose without an executable block.
-                    self.inspectedReplyHashes.insert(hash)
+                guard !extracted.isEmpty, extracted.allSatisfy(\.isComplete) else {
+                    self.retryExtraction(hash, sessionKey: sessionKey, isParseFailure: true)
                     return
                 }
 
-                if extracted.contains(where: { !$0.isComplete }) {
-                    let attempts = (self.incompleteReplyAttempts[hash] ?? 0) + 1
-                    self.incompleteReplyAttempts[hash] = attempts
-                    if attempts >= 5 {
-                        self.inspectedReplyHashes.insert(hash)
-                        let completedOnly = extracted.filter(\.isComplete)
-                        if !completedOnly.isEmpty {
-                            self.cachedReplyScripts[hash] = completedOnly
-                            self.deliver(completedOnly, sessionID: sessionID, windowTitle: windowTitle)
-                        }
-                    } else {
-                        self.scheduleIncompleteRetry()
-                    }
-                } else {
-                    self.inspectedReplyHashes.insert(hash)
-                    self.cachedReplyScripts[hash] = extracted
-                    self.deliver(extracted, sessionID: sessionID, windowTitle: windowTitle)
-                }
+                self.cacheState.recordExtractionSuccess(
+                    extracted,
+                    fingerprint: RowFingerprint(hash: hash, isLowEntropy: isLowEntropy),
+                    sessionKey: sessionKey
+                )
+                self.deliver(extracted, sessionID: sessionID, windowTitle: windowTitle)
             }
         }
     }

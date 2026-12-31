@@ -29,6 +29,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var resetFollowUpStreakItem: NSMenuItem?
     private var echoReplyToggleItem: NSMenuItem?
     private var scriptToggleItem: NSMenuItem?
+    private var scriptRescanItem: NSMenuItem?
     private var scriptFeedbackToggleItem: NSMenuItem?
     private var scriptAutoIterToggleItem: NSMenuItem?
     private var scriptFullPassthroughItem: NSMenuItem?
@@ -139,10 +140,13 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         geminiMonitor.isAuxiliaryConfirmationPending = { [weak clicker] in
             clicker?.hasPendingConfirmation == true
         }
-        geminiMonitor.onEnteredScheduledTarget = { [weak watcher, weak echoSender, weak clicker] in
-            watcher?.triggerImmediateScan()
+        geminiMonitor.onEnteredScheduledTarget = { [weak watcher, weak echoSender, weak clicker] targetSessionID in
+            watcher?.notifyEnteredScheduledTarget(sessionID: targetSessionID)
             echoSender?.scheduleQuickCheck(after: 0.20)
             clicker?.scheduleQuickCheck(after: 0.25)
+        }
+        controller.onFeedbackSent = { [weak watcher] sessionID, windowTitle in
+            watcher?.notifyFeedbackSent(sessionID: sessionID, windowTitle: windowTitle)
         }
         controller.onScriptSucceededWithoutFeedback = { [weak clicker] in
             clicker?.scheduleQuickCheck(after: 0.7)
@@ -305,6 +309,14 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scriptToggle.target = self
         menu.addItem(scriptToggle)
 
+        let scriptRescan = NSMenuItem(
+            title: "",
+            action: #selector(rescanScripts),
+            keyEquivalent: ""
+        )
+        scriptRescan.target = self
+        menu.addItem(scriptRescan)
+
         let scriptFeedbackToggle = NSMenuItem(
             title: "",
             action: #selector(toggleScriptFeedback),
@@ -409,6 +421,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.resetFollowUpStreakItem = resetStreak
         self.echoReplyToggleItem = echoReplyToggle
         self.scriptToggleItem = scriptToggle
+        self.scriptRescanItem = scriptRescan
         self.scriptFeedbackToggleItem = scriptFeedbackToggle
         self.scriptAutoIterToggleItem = scriptAutoIterToggle
         self.scriptFullPassthroughItem = scriptFullPassthrough
@@ -614,6 +627,11 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         render()
     }
 
+    @objc private func rescanScripts() {
+        syncAuxiliaryWatchers()
+        scriptWatcher?.rescan()
+    }
+
     @objc private func toggleScriptFeedback() {
         scriptController.toggleSendFeedbackByDefault()
         render()
@@ -806,6 +824,12 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "接管 # gemini-ax:run 本机脚本"
         )
         scriptToggleItem?.state = scriptOn ? .on : .off
+
+        scriptRescanItem?.title = tr(
+            "Reconnect & Rescan Scripts (Keep Dedup History)",
+            "重新连接并扫描脚本（保留去重记录）"
+        )
+        scriptRescanItem?.isEnabled = scriptOn
 
         scriptFeedbackToggleItem?.title = tr(
             "Auto-Send Script Output Back to Gemini (Closed-Loop)",

@@ -465,6 +465,168 @@ func runBuiltInSelfChecks() -> Int32 {
         return EXIT_FAILURE
     }
 
+    // 5) Low-entropy RowFingerprint invalidation, finite ExtractionRetries, streaming guard, and sidebar single-retry checks.
+    do {
+        var state = SessionScriptCacheState()
+        let sid = "sidebar.conversation.pr1_test"
+        let s1 = [MarkedLocalScript(id: "s1", command: "echo first", isComplete: true)]
+        let s2 = [MarkedLocalScript(id: "s2", command: "echo second", isComplete: true)]
+        let fpLow = RowFingerprint.build(windowTitle: "Gemini", sessionID: sid, textFragments: [])
+        guard verify(fpLow.isLowEntropy, "Empty textFragments must be classified as low-entropy", "空片段指纹必须判定为低熵") else {
+            return EXIT_FAILURE
+        }
+        state.observeStreaming(sessionKey: sid, isStreaming: false)
+        state.recordExtractionSuccess(s1, fingerprint: fpLow, sessionKey: sid)
+
+        // Normal continuous polling without new-turn events must hit cache and NOT re-trigger Copy.
+        let pollHit = state.evaluateFallbackRow(
+            fingerprint: fpLow,
+            isStreaming: false,
+            hasReplyCopyButton: true,
+            dryRun: false,
+            hasPendingCopyCandidate: false,
+            now: 10
+        )
+        guard verify(pollHit == .useCached(s1), "Normal polling must hit cached scripts without re-copying", "普通轮询必须命中缓存不得重复复制") else {
+            return EXIT_FAILURE
+        }
+
+        // Streaming flip (false -> true -> false) must invalidate low-entropy cache and allow new reply copy.
+        state.observeStreaming(sessionKey: sid, isStreaming: true)
+        let duringStream = state.evaluateFallbackRow(
+            fingerprint: fpLow,
+            isStreaming: true,
+            hasReplyCopyButton: false,
+            dryRun: false,
+            hasPendingCopyCandidate: false,
+            now: 11
+        )
+        guard verify(duringStream == .streamingIncomplete, "Streaming row without copy button must be treated as incomplete", "流式无复制按钮行必须判定为未完成") else {
+            return EXIT_FAILURE
+        }
+        state.observeStreaming(sessionKey: sid, isStreaming: false)
+        let afterStream = state.evaluateFallbackRow(
+            fingerprint: fpLow,
+            isStreaming: false,
+            hasReplyCopyButton: true,
+            dryRun: false,
+            hasPendingCopyCandidate: false,
+            now: 12
+        )
+        guard verify(afterStream == .scheduleCopy, "Low-entropy cache must invalidate after streaming finishes", "流式结束后低熵缓存必须失效以允许新复制") else {
+            return EXIT_FAILURE
+        }
+
+        // High-entropy old tail row must survive low-entropy invalidation.
+        let fpHigh = RowFingerprint.build(
+            windowTitle: "Gemini",
+            sessionID: sid,
+            textFragments: ["This is a distinct completed assistant response with plenty of unique content bytes for fingerprinting."]
+        )
+        guard verify(!fpHigh.isLowEntropy, "Distinct long reply must be classified as high-entropy", "长正文回复必须判定为高熵") else {
+            return EXIT_FAILURE
+        }
+        state.recordExtractionSuccess(s2, fingerprint: fpHigh, sessionKey: sid)
+        state.invalidateForNewTurn(sessionKey: sid)
+        let highStillCached = state.evaluateFallbackRow(
+            fingerprint: fpHigh,
+            isStreaming: false,
+            hasReplyCopyButton: true,
+            dryRun: false,
+            hasPendingCopyCandidate: false,
+            now: 13
+        )
+        guard verify(highStillCached == .useCached(s2), "High-entropy cached row must not be evicted by low-entropy invalidation", "高熵旧尾行缓存不应被低熵清理误伤") else {
+            return EXIT_FAILURE
+        }
+
+        // Streaming no-copy-button guard even if cache entry exists.
+        let streamGuard = state.evaluateFallbackRow(
+            fingerprint: fpHigh,
+            isStreaming: true,
+            hasReplyCopyButton: false,
+            dryRun: false,
+            hasPendingCopyCandidate: false,
+            now: 14
+        )
+        guard verify(streamGuard == .streamingIncomplete, "Cached entry must not satisfy streaming row without copy button", "流式且无复制按钮时不得误命中缓存") else {
+            return EXIT_FAILURE
+        }
+
+        // Non-nil rowIdentifier / rowIndex with empty textFragments must remain low-entropy.
+        let fpWithRowMeta = RowFingerprint.build(
+            windowTitle: "Gemini",
+            sessionID: sid,
+            rowIdentifier: "row-static-id",
+            rowIndex: 42,
+            textFragments: []
+        )
+        guard verify(fpWithRowMeta.isLowEntropy, "Unverified rowIdentifier/rowIndex alone must not make empty row high-entropy", "仅凭 rowIdentifier/rowIndex 不得将空文本行判为高熵") else {
+            return EXIT_FAILURE
+        }
+
+        // Repeated short fragments must be deduplicated and not inflate entropy.
+        let fpRepeated = RowFingerprint.build(
+            windowTitle: "Gemini",
+            sessionID: sid,
+            textFragments: Array(repeating: "# gemini-ax:run echo ok", count: 10)
+        )
+        guard verify(fpRepeated.isLowEntropy, "Repeated short fragments must be deduplicated before entropy calculation", "重复短片段去重后不得把低熵行误判为高熵") else {
+            return EXIT_FAILURE
+        }
+
+        // ExtractionRetries finite cap + parseFailureCap + session reset.
+        var retries = ExtractionRetries(delays: [])
+        let r1 = retries.failed("k1", sessionKey: sid, at: 100)
+        let r2 = retries.failed("k1", sessionKey: sid, at: 102)
+        let r3 = retries.failed("k1", sessionKey: sid, at: 110)
+        let r4 = retries.failed("k1", sessionKey: sid, at: 140)
+        let r5 = retries.failed("k1", sessionKey: sid, at: 200)
+        guard verify(!r1.paused && !r2.paused && !r3.paused && !r4.paused && r5.paused && retries.isPaused("k1"),
+                     "ExtractionRetries must pause after finite cap",
+                     "ExtractionRetries 达到有限上限后必须进入暂停态") else {
+            return EXIT_FAILURE
+        }
+        retries.reset(sessionKey: sid)
+        guard verify(retries.ready("k1", at: 201) && !retries.isPaused("k1"),
+                     "ExtractionRetries.reset(sessionKey:) must clear paused state for that session",
+                     "按 sessionKey 重置必须解除该会话暂停状态") else {
+            return EXIT_FAILURE
+        }
+
+        // Sidebar single-retry state machine: retries once on -25200 (.failure), never on non-retryable error.
+        var pressCalls = 0
+        let retryOK = GeminiMonitor.performSidebarPressWithSingleRetry(
+            initialButton: "stale",
+            press: { btn in
+                pressCalls += 1
+                return btn == "stale" ? .failure : .success
+            },
+            refetchFreshButton: { "fresh" },
+            canPress: { _ in true }
+        )
+        guard verify(retryOK == .succeeded(retried: true, firstResult: .failure, retryResult: .success, freshFound: true) && pressCalls == 2,
+                     "Sidebar press must retry exactly once on -25200 with fresh button",
+                     "侧栏点击遇 -25200 必须用新鲜按钮恰好重试一次") else {
+            return EXIT_FAILURE
+        }
+        var nonRetryCalls = 0
+        let nonRetry = GeminiMonitor.performSidebarPressWithSingleRetry(
+            initialButton: "btn",
+            press: { _ in
+                nonRetryCalls += 1
+                return .actionUnsupported
+            },
+            refetchFreshButton: { "fresh" },
+            canPress: { _ in true }
+        )
+        guard verify(nonRetry == .failed(firstResult: .actionUnsupported, retryResult: nil, freshFound: false) && nonRetryCalls == 1,
+                     "Sidebar press must not retry non-retryable AX errors",
+                     "非可重试 AX 错误不得触发侧栏重试") else {
+            return EXIT_FAILURE
+        }
+    }
+
     print(tr(
         "✅ AutoGemini v\(L10n.versionString) self-checks passed (English/Chinese UI & logs, auto-prompt Accessibility permission, visual-line lossless script extraction, multi-window starvation-free scan, URL/command echo-back, Full Passthrough Mode, and unified action delay HUD).",
         "✅ 正式打包版 AutoGemini v\(L10n.versionString) 自检全部通过（中英双语界面与日志、启动自动注册辅助功能权限、同行坐标无损脚本提取、禁用代码块误触保存、多窗口无饥饿扫描、命令/URL自动回发、全放通模式与统一延迟 HUD）。"
