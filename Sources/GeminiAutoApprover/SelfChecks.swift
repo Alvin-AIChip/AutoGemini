@@ -465,6 +465,46 @@ func runBuiltInSelfChecks() -> Int32 {
         return EXIT_FAILURE
     }
 
+    // 5) PR 2 checks: Chinese/English composer Send/Submit label matching, proximity guard, and fail-closed session checks.
+    do {
+        guard verify(GeminiReplySender.isComposerSendLabel("提交"), "Chinese '提交' button label must be recognized", "中文「提交」按钮必须被识别"),
+              verify(GeminiReplySender.isComposerSendLabel("Submit"), "English 'Submit' button label must be recognized", "英文 Submit 按钮必须被识别"),
+              verify(GeminiReplySender.isComposerSendLabel("promptSend"), "promptSend identifier must be recognized", "promptSend 标识必须被识别"),
+              verify(!GeminiReplySender.isComposerSendLabel("Cancel"), "Unrelated button label must not match Send", "无关按钮不应误判为发送按钮") else {
+            return EXIT_FAILURE
+        }
+
+        let inputBox = CGRect(x: 100, y: 600, width: 500, height: 60)
+        let nearbyButton = CGRect(x: 560, y: 610, width: 36, height: 36)
+        let distantButton = CGRect(x: 50, y: 120, width: 80, height: 32)
+        guard verify(GeminiReplySender.nearComposer(inputBox, nearbyButton), "Button adjacent to composer must pass proximity check", "紧邻输入框的发送按钮必须通过邻近校验"),
+              verify(!GeminiReplySender.nearComposer(inputBox, distantButton), "Distant form Submit button must be rejected by proximity check", "远离输入框的表单提交按钮必须被拒绝") else {
+            return EXIT_FAILURE
+        }
+
+        // Fail-closed session guard matrix.
+        guard verify(GeminiReplySender.shouldBlockQuietSend(targetSessionID: "s1", currentSessionID: "s1") == nil,
+                     "Matching sessionID must allow quiet send",
+                     "原会话一致时应允许静默回送"),
+              verify(GeminiReplySender.shouldBlockQuietSend(targetSessionID: "s1", currentSessionID: "s2") != nil,
+                     "Switched sessionID must block quiet send",
+                     "切换会话时静默回送必须拦截"),
+              verify(GeminiReplySender.shouldBlockQuietSend(targetSessionID: "s1", currentSessionID: nil, targetWindowTitle: "Gemini - Chat A", currentWindowTitle: "Gemini - Chat A") == nil,
+                     "Matching specific window title fallback must allow quiet send when sidebar is collapsed",
+                     "侧栏折叠但具体窗口标题一致时应允许静默回送"),
+              verify(GeminiReplySender.shouldBlockQuietSend(targetSessionID: "s1", currentSessionID: nil, targetWindowTitle: "Gemini - Chat A", currentWindowTitle: "Gemini - Chat B") != nil,
+                     "Mismatched window title must block quiet send",
+                     "窗口标题不一致时必须拦截静默回送"),
+              verify(GeminiReplySender.shouldBlockQuietSend(targetSessionID: nil, currentSessionID: "s1", targetWindowTitle: "Gemini", currentWindowTitle: "Gemini") != nil,
+                     "Unverified origin session with generic title must fail closed",
+                     "未锁定原会话且标题泛化时必须默认拦截"),
+              verify(GeminiReplySender.shouldBlockQuietSend(targetSessionID: "s1", currentSessionID: "s2", ignoreSessionCheck: true) == nil,
+                     "Explicit ignoreSessionCheck override must bypass block",
+                     "显式忽略会话校验时应放行") else {
+            return EXIT_FAILURE
+        }
+    }
+
     print(tr(
         "✅ AutoGemini v\(L10n.versionString) self-checks passed (English/Chinese UI & logs, auto-prompt Accessibility permission, visual-line lossless script extraction, multi-window starvation-free scan, URL/command echo-back, Full Passthrough Mode, and unified action delay HUD).",
         "✅ 正式打包版 AutoGemini v\(L10n.versionString) 自检全部通过（中英双语界面与日志、启动自动注册辅助功能权限、同行坐标无损脚本提取、禁用代码块误触保存、多窗口无饥饿扫描、命令/URL自动回发、全放通模式与统一延迟 HUD）。"

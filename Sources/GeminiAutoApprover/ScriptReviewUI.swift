@@ -7,6 +7,13 @@ private struct QueuedScriptTask {
     let windowTitle: String?
 }
 
+struct PendingFeedbackRecovery {
+    let payload: String
+    let originSessionID: String?
+    let windowTitle: String?
+    let reason: String
+}
+
 final class ScriptExecutionController {
     private static let handledHashesKey = "GeminiAutoApprove.handledLocalScriptHashes"
     private let defaults: UserDefaults
@@ -21,6 +28,9 @@ final class ScriptExecutionController {
     private var postFeedbackLockUntil: Date?
     private var activePanel: ScriptReviewPanel?
     private var activeTask: QueuedScriptTask?
+    private var pendingFeedback: PendingFeedbackRecovery?
+    private var recoveryPanel: FeedbackRecoveryPanel?
+    private var isResendingFeedback = false
     private var toastPanel: ScriptToastPanel?
     private var toastDismissWork: DispatchWorkItem?
     private lazy var reviewSound = NSSound(named: "Tink")
@@ -40,8 +50,9 @@ final class ScriptExecutionController {
         rules.maxAutoIterations <= 0 ? "∞" : "\(rules.maxAutoIterations)"
     }
     var currentAutoStreak: Int { autoIterationStreak }
+    var hasPendingFeedbackRecovery: Bool { pendingFeedback != nil }
     var isBusy: Bool {
-        if isExecuting || pendingCount > 0 { return true }
+        if isExecuting || isResendingFeedback || pendingCount > 0 { return true }
         if let lockUntil = postFeedbackLockUntil, Date() < lockUntil { return true }
         return false
     }
@@ -212,6 +223,87 @@ final class ScriptExecutionController {
 
     func showActivePanelIfPresent() {
         activePanel?.orderFrontRegardless()
+    }
+
+    func showFeedbackRecoveryPanel() {
+        guard let recovery = pendingFeedback else { return }
+        presentFeedbackRecovery(recovery)
+    }
+
+    func copyPendingFeedback() {
+        guard let recovery = pendingFeedback else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(recovery.payload, forType: .string)
+        log(tr(
+            "Copied blocked script feedback payload to clipboard",
+            "已将待补发的脚本回执复制到剪贴板"
+        ))
+        showToast(
+            title: tr("Copied Script Output", "已复制脚本回执"),
+            subtitle: tr("Paste it into the original Gemini conversation", "请粘贴回原 Gemini 对话"),
+            succeeded: true
+        )
+    }
+
+    func resendPendingFeedback(ignoreSessionCheck: Bool = false) {
+        guard !isResendingFeedback, let recovery = pendingFeedback else { return }
+        isResendingFeedback = true
+        recoveryPanel?.setBusyState(tr("Resending to original session…", "正在核验原会话并补发…"))
+        onStateChange?()
+        let quietScript = !defaults.bool(forKey: "AllowScriptForegroundFallback")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await GeminiReplySender.sendToConversation(
+                recovery.payload,
+                targetSessionID: recovery.originSessionID,
+                targetWindowTitle: recovery.windowTitle,
+                quietScript: quietScript,
+                ignoreSessionCheck: ignoreSessionCheck,
+                allowQuietSidebarSwitch: true
+            )
+            self.isResendingFeedback = false
+            switch outcome {
+            case .sent:
+                self.pendingFeedback = nil
+                self.closeRecoveryPanel()
+                log(tr("Resent blocked script output to Gemini", "已成功补发此前拦截的脚本回执"))
+                self.showToast(
+                    title: tr("Resent Script Output", "脚本回执已补发"),
+                    subtitle: tr("Delivered to original Gemini session", "已回送至原 Gemini 会话"),
+                    succeeded: true
+                )
+            case .draftProtectedCopiedToClipboard:
+                let msg = tr(
+                    "Composer has an unsent draft; clear it first or copy the output manually",
+                    "输入框有未发送草稿，请清空后再补发或直接复制回执"
+                )
+                self.recoveryPanel?.setErrorState(msg)
+            case .failed(let err):
+                self.recoveryPanel?.setErrorState(err)
+            }
+            self.onStateChange?()
+        }
+    }
+
+    private func presentFeedbackRecovery(_ recovery: PendingFeedbackRecovery) {
+        pendingFeedback = recovery
+        recoveryPanel?.orderOut(nil)
+        let panel = FeedbackRecoveryPanel(
+            recovery: recovery,
+            onResend: { [weak self] in self?.resendPendingFeedback(ignoreSessionCheck: false) },
+            onCopy: { [weak self] in self?.copyPendingFeedback() },
+            onDismiss: { [weak self] in self?.closeRecoveryPanel() }
+        )
+        recoveryPanel = panel
+        panel.center()
+        panel.orderFrontRegardless()
+        onStateChange?()
+    }
+
+    private func closeRecoveryPanel() {
+        recoveryPanel?.orderOut(nil)
+        recoveryPanel = nil
     }
 
     func openLastRunLog() {
@@ -457,25 +549,51 @@ final class ScriptExecutionController {
                     "脚本已执行完毕，正在锁定原会话并回送输出…"
                 ))
                 let payload = GeminiReplySender.formatFeedbackMessage(command: script.command, result: result)
+                let quietScript = !self.defaults.bool(forKey: "AllowScriptForegroundFallback")
                 let sendOutcome = await GeminiReplySender.sendToConversation(
                     payload,
                     targetSessionID: task.originSessionID,
-                    targetWindowTitle: task.windowTitle
+                    targetWindowTitle: task.windowTitle,
+                    quietScript: quietScript
                 )
                 switch sendOutcome {
                 case .sent:
+                    self.pendingFeedback = nil
+                    self.closeRecoveryPanel()
                     feedbackNote = tr(" · Output sent to Gemini", " · 输出已回送 Gemini")
                     log(tr(
                         "Local script output sent back to originating Gemini session",
                         "本机脚本输出已自动回送至原 Gemini 会话"
                     ))
                 case .draftProtectedCopiedToClipboard:
-                    feedbackNote = tr(" · Draft detected, copied to clipboard", " · 输入框有草稿，回传内容已复制")
+                    if quietScript {
+                        let reason = tr(
+                            "Unsent draft detected in Gemini composer; silent send paused without overwriting your clipboard.",
+                            "检测到 Gemini 输入框有未发送草稿，静默回送已拦截且未覆盖你的剪贴板。"
+                        )
+                        self.presentFeedbackRecovery(PendingFeedbackRecovery(
+                            payload: payload,
+                            originSessionID: task.originSessionID,
+                            windowTitle: task.windowTitle,
+                            reason: reason
+                        ))
+                        feedbackNote = tr(" · Draft protected (recovery panel opened)", " · 输入框有草稿，已弹出补发面板")
+                    } else {
+                        feedbackNote = tr(" · Draft detected, copied to clipboard", " · 输入框有草稿，回传内容已复制")
+                    }
                     log(tr(
-                        "Unsent draft detected in Gemini composer; copied script output to clipboard to protect draft",
-                        "Gemini 输入框已有未发送草稿，回传结果已写入剪贴板以保护草稿"
+                        "Unsent draft detected in Gemini composer; protected user draft",
+                        "Gemini 输入框已有未发送草稿，已保护草稿未覆盖"
                     ))
                 case .failed(let err):
+                    if quietScript {
+                        self.presentFeedbackRecovery(PendingFeedbackRecovery(
+                            payload: payload,
+                            originSessionID: task.originSessionID,
+                            windowTitle: task.windowTitle,
+                            reason: err
+                        ))
+                    }
                     feedbackNote = tr(" · Feedback notice (\(err))", " · 回送提示(\(err))")
                     log(tr(
                         "Local script feedback notice: \(err)",
@@ -862,4 +980,129 @@ private final class ScriptToastPanel: NSPanel {
     }
 
     @objc private func handleClick() { onClick() }
+}
+
+private final class FeedbackRecoveryPanel: NSPanel, NSWindowDelegate {
+    private let onResend: () -> Void
+    private let onCopy: () -> Void
+    private let onDismiss: () -> Void
+    private let headerLabel = NSTextField(wrappingLabelWithString: "")
+    private let statusLabel = NSTextField(wrappingLabelWithString: "")
+    private let dismissButton: ClickThroughButton
+    private let copyButton: ClickThroughButton
+    private let resendButton: ClickThroughButton
+
+    init(
+        recovery: PendingFeedbackRecovery,
+        onResend: @escaping () -> Void,
+        onCopy: @escaping () -> Void,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.onResend = onResend
+        self.onCopy = onCopy
+        self.onDismiss = onDismiss
+        self.dismissButton = ClickThroughButton(title: tr("Close", "关闭"), target: nil, action: nil)
+        self.copyButton = ClickThroughButton(title: tr("Copy Output", "复制回执"), target: nil, action: nil)
+        self.resendButton = ClickThroughButton(title: tr("Resend to Origin Session", "切回原对话后补发"), target: nil, action: nil)
+
+        super.init(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 390),
+            styleMask: [.titled, .closable, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        title = tr("Script Feedback Recovery · AutoGemini", "脚本回执防串会话恢复 · AutoGemini")
+        level = .floating
+        collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        isReleasedWhenClosed = false
+        hidesOnDeactivate = false
+        becomesKeyOnlyIfNeeded = true
+        delegate = self
+
+        headerLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        headerLabel.textColor = .systemOrange
+        headerLabel.stringValue = recovery.reason
+
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 596, height: 220))
+        textView.autoresizingMask = [.width]
+        textView.isEditable = false
+        textView.isVerticallyResizable = true
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainerInset = NSSize(width: 10, height: 8)
+        textView.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        let previewLimit = 8000
+        textView.string = recovery.payload.count > previewLimit
+            ? String(recovery.payload.prefix(previewLimit)) + tr("\n…(truncated preview; copy or resend uses full output)", "\n…（仅截断预览，复制与补发使用完整内容）")
+            : recovery.payload
+        scroll.documentView = textView
+
+        statusLabel.font = .systemFont(ofSize: 11.5)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.stringValue = tr(
+            "Your clipboard was not modified. Return to the original conversation and click Resend, or copy manually.",
+            "未覆盖你的剪贴板。可切回原对话后点击补发，或手动复制回执。"
+        )
+
+        dismissButton.target = self
+        dismissButton.action = #selector(handleDismiss)
+        dismissButton.keyEquivalent = "\u{1b}"
+
+        copyButton.target = self
+        copyButton.action = #selector(handleCopy)
+
+        resendButton.target = self
+        resendButton.action = #selector(handleResend)
+        resendButton.keyEquivalent = "\r"
+        resendButton.bezelColor = .controlAccentColor
+
+        let buttonRow = NSStackView(views: [dismissButton, copyButton, resendButton])
+        buttonRow.orientation = .horizontal
+        buttonRow.spacing = 10
+
+        let stack = NSStackView(views: [headerLabel, scroll, statusLabel, buttonRow])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 11
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        if let contentView {
+            contentView.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
+                stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
+                stack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 18),
+                stack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -18),
+                headerLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
+                scroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
+                scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 210),
+                statusLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            ])
+        }
+    }
+
+    func setBusyState(_ text: String) {
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.stringValue = text
+        resendButton.isEnabled = false
+        copyButton.isEnabled = false
+    }
+
+    func setErrorState(_ text: String) {
+        statusLabel.textColor = .systemOrange
+        statusLabel.stringValue = text
+        resendButton.isEnabled = true
+        copyButton.isEnabled = true
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        onDismiss()
+        return false
+    }
+
+    @objc private func handleDismiss() { onDismiss() }
+    @objc private func handleCopy() { onCopy() }
+    @objc private func handleResend() { onResend() }
 }

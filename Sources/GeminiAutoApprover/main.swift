@@ -30,11 +30,13 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var echoReplyToggleItem: NSMenuItem?
     private var scriptToggleItem: NSMenuItem?
     private var scriptFeedbackToggleItem: NSMenuItem?
+    private var scriptQuietFeedbackToggleItem: NSMenuItem?
     private var scriptAutoIterToggleItem: NSMenuItem?
     private var scriptFullPassthroughItem: NSMenuItem?
     private var scriptIterLimitItem: NSMenuItem?
     private var resetScriptStreakMenuItem: NSMenuItem?
     private var pendingScriptItem: NSMenuItem?
+    private var pendingFeedbackItem: NSMenuItem?
     private var scriptLogItem: NSMenuItem?
     private var scriptRulesItem: NSMenuItem?
     private var activityLogItem: NSMenuItem?
@@ -313,6 +315,14 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scriptFeedbackToggle.target = self
         menu.addItem(scriptFeedbackToggle)
 
+        let scriptQuietToggle = NSMenuItem(
+            title: "",
+            action: #selector(toggleQuietScriptFeedback),
+            keyEquivalent: ""
+        )
+        scriptQuietToggle.target = self
+        menu.addItem(scriptQuietToggle)
+
         let scriptAutoIterToggle = NSMenuItem(
             title: "",
             action: #selector(toggleScriptAutoIter),
@@ -360,6 +370,15 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pendingScript.target = self
         pendingScript.isHidden = true
         menu.addItem(pendingScript)
+
+        let pendingFeedback = NSMenuItem(
+            title: "",
+            action: #selector(showPendingFeedbackPanel),
+            keyEquivalent: ""
+        )
+        pendingFeedback.target = self
+        pendingFeedback.isHidden = true
+        menu.addItem(pendingFeedback)
 
         let scriptLog = NSMenuItem(
             title: "",
@@ -410,11 +429,13 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.echoReplyToggleItem = echoReplyToggle
         self.scriptToggleItem = scriptToggle
         self.scriptFeedbackToggleItem = scriptFeedbackToggle
+        self.scriptQuietFeedbackToggleItem = scriptQuietToggle
         self.scriptAutoIterToggleItem = scriptAutoIterToggle
         self.scriptFullPassthroughItem = scriptFullPassthrough
         self.scriptIterLimitItem = scriptIterLimit
         self.resetScriptStreakMenuItem = resetScriptStreakItem
         self.pendingScriptItem = pendingScript
+        self.pendingFeedbackItem = pendingFeedback
         self.scriptLogItem = scriptLog
         self.scriptRulesItem = scriptRules
         self.activityLogItem = logs
@@ -619,6 +640,20 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         render()
     }
 
+    @objc private func toggleQuietScriptFeedback() {
+        let currentlyQuiet = !defaults.bool(forKey: "AllowScriptForegroundFallback")
+        defaults.set(currentlyQuiet, forKey: "AllowScriptForegroundFallback")
+        log(currentlyQuiet
+            ? tr("Allowed foreground fallback when sending script output", "已允许脚本回送置前回退")
+            : tr("Enabled silent fail-closed script feedback (no focus steal)", "已开启脚本静默防串会话回送（不主动置前）")
+        )
+        render()
+    }
+
+    @objc private func showPendingFeedbackPanel() {
+        scriptController.showFeedbackRecoveryPanel()
+    }
+
     @objc private func toggleScriptAutoIter() {
         scriptController.toggleAutoApproveNonHighRisk()
         render()
@@ -814,6 +849,14 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scriptFeedbackToggleItem?.state = scriptController.sendFeedbackByDefault ? .on : .off
         scriptFeedbackToggleItem?.isEnabled = scriptOn
 
+        let quietOn = !defaults.bool(forKey: "AllowScriptForegroundFallback")
+        scriptQuietFeedbackToggleItem?.title = tr(
+            "Silent Fail-Closed Script Feedback (No Focus Steal)",
+            "脚本静默防串会话回送（不主动置前）"
+        )
+        scriptQuietFeedbackToggleItem?.state = quietOn ? .on : .off
+        scriptQuietFeedbackToggleItem?.isEnabled = scriptOn && scriptController.sendFeedbackByDefault
+
         scriptAutoIterToggleItem?.title = tr(
             "Auto-Run Non-High-Risk Scripts Without Prompt",
             "免弹窗自动执行非高危脚本"
@@ -850,6 +893,14 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pendingScriptItem?.title = tr(
                 "Review Pending Local Scripts (\(pendingScripts))…",
                 "审核待执行的本机脚本（\(pendingScripts)）…"
+            )
+        }
+        let hasRecovery = scriptController.hasPendingFeedbackRecovery
+        pendingFeedbackItem?.isHidden = !hasRecovery
+        if hasRecovery {
+            pendingFeedbackItem?.title = tr(
+                "Resend / Copy Blocked Script Output…",
+                "补发或复制被拦截的脚本回执…"
             )
         }
         scriptLogItem?.title = tr("Open Last Local Script Log", "打开上次本机脚本日志")
@@ -916,10 +967,12 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         monitor.expireIfNeeded()
         scriptController.reloadRules()
         syncAuxiliaryWatchers()
-        scriptWatcher?.triggerImmediateScan()
-        echoReplySender?.scheduleQuickCheck(after: 0.15)
         updateCountdown()
         render()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            self?.scriptWatcher?.triggerImmediateScan()
+            self?.echoReplySender?.scheduleQuickCheck(after: 0.15)
+        }
         log(tr("Opened control menu", "已打开控制菜单"))
     }
 
