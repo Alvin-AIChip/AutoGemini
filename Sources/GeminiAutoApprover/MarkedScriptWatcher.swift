@@ -294,7 +294,9 @@ final class MarkedScriptWatcher {
             names: [kAXLayoutChangedNotification, kAXRowCountChangedNotification]
         )
 
-        let tailRows = nonEmptyTailRows(in: transcript.list, maxCount: 3)
+        // Only inspect the newest non-empty row so once feedback is posted back as the latest row,
+        // older assistant replies in the viewport are never re-triggered by UI text/layout churn.
+        let tailRows = nonEmptyTailRows(in: transcript.list, maxCount: 1)
         guard !tailRows.isEmpty else { return false }
 
         let sessionID = sidebarMatcher.snapshot(in: window)?.selected?.sessionID
@@ -364,8 +366,7 @@ final class MarkedScriptWatcher {
             }
 
             let signatureSource = (windowTitle ?? "") + "|" + (sessionID ?? "") + "|"
-                + rowTextFragments.prefix(12).map(\.text).joined(separator: "|")
-                + "|" + rowTextFragments.suffix(4).map(\.text).joined(separator: "|")
+                + rowTextFragments.prefix(6).map(\.text).joined(separator: "|")
             let rowHash = localScriptHash(signatureSource)
 
             for parsed in rowDirectScripts {
