@@ -294,9 +294,11 @@ final class MarkedScriptWatcher {
             names: [kAXLayoutChangedNotification, kAXRowCountChangedNotification]
         )
 
-        // Only inspect the newest non-empty row so once feedback is posted back as the latest row,
-        // older assistant replies in the viewport are never re-triggered by UI text/layout churn.
-        let tailRows = nonEmptyTailRows(in: transcript.list, maxCount: 1)
+        // Inspect up to the newest 2 non-empty rows: Gemini Desktop appends a standalone
+        // "View backup" / "查看备份" row below an assistant reply whenever local files were edited.
+        // We skip that footer row to inspect the actual newest reply, and stop immediately once we
+        // hit a feedback row or finish inspecting the single newest real reply (never rescanning older turns).
+        let tailRows = nonEmptyTailRows(in: transcript.list, maxCount: 2)
         guard !tailRows.isEmpty else { return false }
 
         let sessionID = sidebarMatcher.snapshot(in: window)?.selected?.sessionID
@@ -366,6 +368,14 @@ final class MarkedScriptWatcher {
             }
 
             if rowTextFragments.contains(where: { $0.text.contains("[AutoGemini") }) {
+                break
+            }
+
+            // Skip Gemini Desktop's standalone "View backup" / "查看备份" footer row and inspect the reply above it.
+            let joinedRowPlain = rowTextFragments.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if replyCopyButton == nil,
+               !sawRunMarkerAnywhereInRow,
+               (joinedRowPlain.isEmpty || joinedRowPlain == "查看备份" || joinedRowPlain.lowercased() == "view backup" || rowTextFragments.count <= 2 && (joinedRowPlain.contains("查看备份") || joinedRowPlain.lowercased().contains("view backup"))) {
                 continue
             }
 
@@ -434,6 +444,8 @@ final class MarkedScriptWatcher {
                     )
                 }
             }
+            // Stop after inspecting the single newest real message row so older replies are never re-triggered.
+            break
         }
 
         if sawIncomplete {
