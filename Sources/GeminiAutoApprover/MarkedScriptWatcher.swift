@@ -365,6 +365,10 @@ final class MarkedScriptWatcher {
                 }
             }
 
+            if rowTextFragments.contains(where: { $0.text.contains("[AutoGemini") }) {
+                continue
+            }
+
             let signatureSource = (windowTitle ?? "") + "|" + (sessionID ?? "") + "|"
                 + rowTextFragments.prefix(6).map(\.text).joined(separator: "|")
             let rowHash = localScriptHash(signatureSource)
