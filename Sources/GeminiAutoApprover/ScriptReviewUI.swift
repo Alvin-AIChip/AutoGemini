@@ -17,6 +17,7 @@ final class ScriptExecutionController {
     private var isExecuting = false
     private var executionTask: Task<Void, Never>?
     private var autoIterationStreak = 0
+    private var recentCommandTimestamps: [String: Date] = [:]
     private var lastAutoExecAt: Date?
     private var postFeedbackLockUntil: Date?
     private var activePanel: ScriptReviewPanel?
@@ -183,16 +184,23 @@ final class ScriptExecutionController {
     func enqueueBatch(_ batch: DetectedLocalScriptBatch) {
         reloadRules()
         guard rules.enabled else { return }
+        guard !isExecuting else { return }
 
-        if let lastAutoExecAt, Date().timeIntervalSince(lastAutoExecAt) >= 120, autoIterationStreak > 0 {
+        let now = Date()
+        if let lastAutoExecAt, now.timeIntervalSince(lastAutoExecAt) >= 120, autoIterationStreak > 0 {
             autoIterationStreak = 0
         }
 
         var added = false
         for script in batch.scripts where script.isComplete {
+            let cmdHash = localScriptHash(script.command)
+            if let lastAt = recentCommandTimestamps[cmdHash], now.timeIntervalSince(lastAt) < 30 {
+                continue
+            }
             guard !handledHashes.contains(script.id),
                   activePanel?.script.id != script.id,
-                  !queue.contains(where: { $0.script.id == script.id }) else {
+                  !queue.contains(where: { $0.script.id == script.id }),
+                  !queue.contains(where: { localScriptHash($0.script.command) == cmdHash }) else {
                 continue
             }
             queue.append(
@@ -333,6 +341,7 @@ final class ScriptExecutionController {
         let script = task.script
         isExecuting = true
         markHandled(script.id)
+        recentCommandTimestamps[localScriptHash(script.command)] = Date()
         if remember {
             reloadRules()
             if rules.rememberCommand(script.command) {
@@ -484,6 +493,7 @@ final class ScriptExecutionController {
                 }
             }
 
+            self.recentCommandTimestamps[localScriptHash(script.command)] = Date()
             self.isExecuting = false
             self.executionTask = nil
             self.closePanel()
