@@ -314,6 +314,8 @@ final class MarkedScriptWatcher {
             var rowTextFragments: [(text: String, y: CGFloat?)] = []
             var sawRunMarkerAnywhereInRow = false
 
+            var rowDirectScripts: [MarkedLocalScript] = []
+
             while let current = stack.popLast(), visited < 2500 {
                 visited += 1
                 let role = AX.role(current) ?? ""
@@ -321,15 +323,13 @@ final class MarkedScriptWatcher {
                 if role == kAXStaticTextRole || role == kAXTextAreaRole {
                     if let text = nodeText(current) {
                         rowTextFragments.append((text, nodeYPosition(current)))
-                        if text.contains("gemini-ax:run") {
+                        if text.contains("gemini-ax:run") || text.contains("gemini-ax") {
                             sawRunMarkerAnywhereInRow = true
                         }
                         if text.contains("# gemini-ax:run"), let parsed = extractMarkedLocalScript(from: text) {
                             if parsed.isComplete {
                                 rowFoundComplete = true
-                                if seenIDs.insert(parsed.id).inserted {
-                                    completeScripts.append(parsed)
-                                }
+                                rowDirectScripts.append(parsed)
                             } else {
                                 sawIncomplete = true
                             }
@@ -363,27 +363,52 @@ final class MarkedScriptWatcher {
                 }
             }
 
+            let signatureSource = (windowTitle ?? "") + "|" + (sessionID ?? "") + "|"
+                + rowTextFragments.prefix(12).map(\.text).joined(separator: "|")
+                + "|" + rowTextFragments.suffix(4).map(\.text).joined(separator: "|")
+            let rowHash = localScriptHash(signatureSource)
+
+            for parsed in rowDirectScripts {
+                let scoped = MarkedLocalScript(
+                    id: localScriptHash("\(rowHash)|\(parsed.id)"),
+                    command: parsed.command,
+                    isComplete: parsed.isComplete
+                )
+                if seenIDs.insert(scoped.id).inserted {
+                    completeScripts.append(scoped)
+                }
+            }
+
             // Reassemble syntax-highlighted code spans by visual line (same y-coordinate = same line)
             // so we extract pristine commands directly from AX with zero button clicks and zero Save sheets.
-            if !rowFoundComplete, sawRunMarkerAnywhereInRow, !rowTextFragments.isEmpty {
+            if !rowFoundComplete, !rowTextFragments.isEmpty {
                 let orderedText = reassembleByVisualLine(rowTextFragments)
-                let joinedExtracted = extractMarkedLocalScripts(fromMarkdown: orderedText)
-                for item in joinedExtracted {
-                    if item.isComplete {
-                        rowFoundComplete = true
-                        if seenIDs.insert(item.id).inserted {
-                            completeScripts.append(item)
+                if orderedText.contains("gemini-ax:run") {
+                    sawRunMarkerAnywhereInRow = true
+                }
+                if sawRunMarkerAnywhereInRow {
+                    let joinedExtracted = extractMarkedLocalScripts(fromMarkdown: orderedText)
+                    for item in joinedExtracted {
+                        if item.isComplete {
+                            rowFoundComplete = true
+                            let scoped = MarkedLocalScript(
+                                id: localScriptHash("\(rowHash)|\(item.id)"),
+                                command: item.command,
+                                isComplete: item.isComplete
+                            )
+                            if seenIDs.insert(scoped.id).inserted {
+                                completeScripts.append(scoped)
+                            }
+                        } else {
+                            sawIncomplete = true
                         }
-                    } else {
-                        sawIncomplete = true
                     }
                 }
             }
 
             // Safe fallback: only press the reply-level copy-button ("Copy response"), never code-widget buttons.
             if !rowFoundComplete, sawRunMarkerAnywhereInRow {
-                let signatureSource = (windowTitle ?? "") + "|" + (sessionID ?? "") + "|" + rowTextFragments.prefix(12).map(\.text).joined(separator: "|")
-                let hash = localScriptHash(signatureSource)
+                let hash = rowHash
                 if let cached = cachedReplyScripts[hash] {
                     for item in cached where item.isComplete && seenIDs.insert(item.id).inserted {
                         rowFoundComplete = true
@@ -513,10 +538,24 @@ final class MarkedScriptWatcher {
                     return
                 }
 
-                let extracted = extractMarkedLocalScripts(fromMarkdown: copiedText)
+                let rawExtracted = extractMarkedLocalScripts(fromMarkdown: copiedText)
+                let extracted = rawExtracted.map { item in
+                    MarkedLocalScript(
+                        id: localScriptHash("\(hash)|\(item.id)"),
+                        command: item.command,
+                        isComplete: item.isComplete
+                    )
+                }
                 if extracted.isEmpty {
                     // False positive mention of gemini-ax:run in prose without an executable block.
                     self.inspectedReplyHashes.insert(hash)
+                    self.logDiagnosticOnce(
+                        "copy-empty|\(hash.prefix(8))",
+                        tr(
+                            "Copied reply (\(copiedText.count) chars) contained no valid # gemini-ax:run block",
+                            "已复制回答（\(copiedText.count) 字符）但未解析出有效的 # gemini-ax:run 脚本块"
+                        )
+                    )
                     return
                 }
 
